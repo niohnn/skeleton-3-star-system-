@@ -51,7 +51,7 @@ MAX_STAR_LIGHTS = 32
 NUM_NEBULAE = 32
 HDR_SAMPLES = 4
 REFERENCE_EXPOSURE = 1.8  # a sunlit Lambert surface at 1 AU lands near middle grey
-EXPOSURE_RANGE = (2.0**-6, 2.0**2)  # metered exposure limits, relative to the reference
+EXPOSURE_RANGE = (2.0**-10, 2.0**2)  # metered exposure limits, relative to the reference
 EXPOSURE_ADAPT_SECONDS = 0.5
 BLOOM_LEVELS = 6
 BLOOM_STRENGTH = 0.04
@@ -59,6 +59,7 @@ METER_SIZE = 256
 ROCKY_SHELL = 1.03  # atmosphere top, in planet radii; camera_clearance keeps the camera outside
 GAS_SHELL = 1.04
 SUBJECT_LUMINANCE = 0.005  # metering ignores planet pixels darker than this (night side)
+METER_CENTRE_SIGMA = 0.15  # centre weighting of the meter, in frame widths
 
 # Simulation controls
 paused = False
@@ -150,7 +151,10 @@ ATMOSPHERE_FRAGMENT_SHADER = load_shader(
 TONEMAP_FRAGMENT_SHADER = load_shader("tonemap.frag", defines={"BLOOM_LEVELS": BLOOM_LEVELS})
 BLOOM_DOWN_FRAGMENT_SHADER = load_shader("bloom_down.frag")
 BLOOM_UP_FRAGMENT_SHADER = load_shader("bloom_up.frag")
-METER_FRAGMENT_SHADER = load_shader("meter.frag", defines={"SUBJECT_LUMINANCE": SUBJECT_LUMINANCE})
+METER_FRAGMENT_SHADER = load_shader(
+    "meter.frag",
+    defines={"SUBJECT_LUMINANCE": SUBJECT_LUMINANCE, "CENTRE_SIGMA": METER_CENTRE_SIGMA},
+)
 EXPOSURE_FRAGMENT_SHADER = load_shader("exposure.frag")
 
 # ============================================================
@@ -1364,12 +1368,16 @@ bloom_up_program, bloom_up_vao = fullscreen_program(BLOOM_UP_FRAGMENT_SHADER, so
 meter_program, meter_vao = fullscreen_program(METER_FRAGMENT_SHADER, hdr=0)
 exposure_program, exposure_vao = fullscreen_program(EXPOSURE_FRAGMENT_SHADER, meter=0, previous=1)
 
-meter_texture = ctx.texture((METER_SIZE, METER_SIZE), 2, dtype="f2")
+meter_texture = ctx.texture((METER_SIZE, METER_SIZE), 4, dtype="f2")
 meter_texture.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
 meter_fbo = ctx.framebuffer(color_attachments=[meter_texture])
 exposure_program["meter_level"].value = math.log2(METER_SIZE)
 exposure_program["reference"].value = REFERENCE_EXPOSURE
 exposure_program["metered_range"].value = EXPOSURE_RANGE
+_meter_axis = (np.arange(METER_SIZE) + 0.5) / METER_SIZE - 0.5
+exposure_program["centre_weight"].value = float(
+    np.mean(np.exp(-(_meter_axis**2) / (2 * METER_CENTRE_SIGMA**2))) ** 2
+)
 
 # The exposure lives in a 1x1 texture that the GPU updates each frame (ping-pong),
 # so the CPU never waits for the metered value. Tonemap and trails read it.
@@ -2911,7 +2919,7 @@ def draw_scene(projection, view, far_plane, width, height, current_time, delta_t
     ensure_render_targets(width, height)
     hdr_fbo.use()
     hdr_fbo.clear(0.0, 0.0, 0.0, 0.0)
-    # Blended draws leave alpha alone; opaque planets write 1 there for the exposure meter.
+    # Blended draws leave alpha alone; bodies write +1 (planet) or -1 (star) for the meter.
     ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA, moderngl.ZERO, moderngl.ONE
     draw_background(projection, view, width, height, far_plane)
 
