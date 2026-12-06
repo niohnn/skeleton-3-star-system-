@@ -47,6 +47,11 @@ MAX_STAR_LIGHTS = 32
 NUM_NEBULAE = 32
 HDR_SAMPLES = 4
 REFERENCE_EXPOSURE = 1.8  # a sunlit Lambert surface at 1 AU lands near middle grey
+EXPOSURE_RANGE = (2.0**-6, 2.0**2)  # metered exposure limits, relative to the reference
+EXPOSURE_ADAPT_SECONDS = 0.5
+BLOOM_LEVELS = 6
+BLOOM_STRENGTH = 0.04
+METER_SIZE = 256
 
 # Simulation controls
 paused = False
@@ -55,6 +60,9 @@ star_scale = 1.0
 planet_scale = 1.0
 show_planets = True
 show_trails = True
+show_bloom = True
+auto_exposure = True
+exposure_ev = 0.0
 
 # Interface palette (RGBA 0-1): the plate archive. Smoked plate glass, its green
 # cut edge, emulsion-white text, manila sleeve tags and red marking ink.
@@ -119,7 +127,11 @@ FULLSCREEN_VERTEX_SHADER = load_shader("fullscreen.vert")
 NEBULA_FRAGMENT_SHADER = load_shader(
     "nebula.frag", defines={"NUM_NEBULAE": NUM_NEBULAE}, include="display.glsl"
 )
-TONEMAP_FRAGMENT_SHADER = load_shader("tonemap.frag")
+TONEMAP_FRAGMENT_SHADER = load_shader("tonemap.frag", defines={"BLOOM_LEVELS": BLOOM_LEVELS})
+BLOOM_DOWN_FRAGMENT_SHADER = load_shader("bloom_down.frag")
+BLOOM_UP_FRAGMENT_SHADER = load_shader("bloom_up.frag")
+METER_FRAGMENT_SHADER = load_shader("meter.frag")
+EXPOSURE_FRAGMENT_SHADER = load_shader("exposure.frag")
 
 # ============================================================
 # CENTRAL TRINARY
@@ -1306,26 +1318,59 @@ body_vao = ctx.vertex_array(
 # tonemap pass turns it into display colour. Labels and the UI draw afterwards.
 # ============================================================
 
-tonemap_program = ctx.program(
-    vertex_shader=FULLSCREEN_VERTEX_SHADER, fragment_shader=TONEMAP_FRAGMENT_SHADER
-)
-tonemap_program["hdr"].value = 0
-tonemap_program["bloom"].value = 2
-tonemap_vao = ctx.vertex_array(tonemap_program, [])
 
-exposure = REFERENCE_EXPOSURE
+def fullscreen_program(fragment_shader, **samplers):
+    program = ctx.program(vertex_shader=FULLSCREEN_VERTEX_SHADER, fragment_shader=fragment_shader)
+    for name, unit in samplers.items():
+        program[name].value = unit
+    return program, ctx.vertex_array(program, [])
+
+
+tonemap_program, tonemap_vao = fullscreen_program(
+    TONEMAP_FRAGMENT_SHADER, hdr=0, bloom=2, exposure=3
+)
+bloom_down_program, bloom_down_vao = fullscreen_program(BLOOM_DOWN_FRAGMENT_SHADER, source=0)
+bloom_up_program, bloom_up_vao = fullscreen_program(BLOOM_UP_FRAGMENT_SHADER, source=0)
+meter_program, meter_vao = fullscreen_program(METER_FRAGMENT_SHADER, hdr=0)
+exposure_program, exposure_vao = fullscreen_program(EXPOSURE_FRAGMENT_SHADER, meter=0, previous=1)
+
+meter_texture = ctx.texture((METER_SIZE, METER_SIZE), 1, dtype="f2")
+meter_texture.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
+meter_fbo = ctx.framebuffer(color_attachments=[meter_texture])
+exposure_program["meter_level"].value = math.log2(METER_SIZE)
+exposure_program["reference"].value = REFERENCE_EXPOSURE
+exposure_program["metered_range"].value = EXPOSURE_RANGE
+
+# The exposure lives in a 1x1 texture that the GPU updates each frame (ping-pong),
+# so the CPU never waits for the metered value. Tonemap and trails read it.
+EXPOSURE_TEXTURE_UNIT = 3
+exposure_targets = []
+for _ in range(2):
+    _texture = ctx.texture((1, 1), 1, np.float32([REFERENCE_EXPOSURE]).tobytes(), dtype="f4")
+    _texture.filter = (moderngl.NEAREST, moderngl.NEAREST)
+    exposure_targets.append((_texture, ctx.framebuffer(color_attachments=[_texture])))
 render_size = None
 render_targets = []
+bloom_levels = []  # (texture, framebuffer), half resolution first
 
 
 def release_render_targets():
     for gl_object in render_targets:
         gl_object.release()
     render_targets.clear()
+    bloom_levels.clear()
+
+
+def float_target(width, height):
+    texture = ctx.texture((width, height), 4, dtype="f2")
+    texture.repeat_x = texture.repeat_y = False
+    framebuffer = ctx.framebuffer(color_attachments=[texture])
+    render_targets.extend([framebuffer, texture])
+    return texture, framebuffer
 
 
 def ensure_render_targets(width, height):
-    """(Re)create the HDR targets when the scene size changes."""
+    """(Re)create the HDR and bloom targets when the scene size changes."""
     global render_size, hdr_fbo, resolved_texture, resolved_fbo
 
     if render_size == (width, height):
@@ -1336,20 +1381,66 @@ def ensure_render_targets(width, height):
     hdr_color = ctx.renderbuffer((width, height), 4, samples=samples, dtype="f2")
     hdr_depth = ctx.depth_renderbuffer((width, height), samples=samples)
     hdr_fbo = ctx.framebuffer(color_attachments=[hdr_color], depth_attachment=hdr_depth)
-    resolved_texture = ctx.texture((width, height), 4, dtype="f2")
-    resolved_texture.repeat_x = resolved_texture.repeat_y = False
-    resolved_fbo = ctx.framebuffer(color_attachments=[resolved_texture])
-    render_targets.extend([hdr_fbo, hdr_color, hdr_depth, resolved_fbo, resolved_texture])
+    render_targets.extend([hdr_fbo, hdr_color, hdr_depth])
+    resolved_texture, resolved_fbo = float_target(width, height)
+    for level in range(1, BLOOM_LEVELS + 1):
+        bloom_levels.append(float_target(max(width >> level, 1), max(height >> level, 1)))
 
 
-def tonemap(width, height, bloom_texture, bloom_strength):
+def run_fullscreen(vao, framebuffer):
+    framebuffer.use()
+    vao.render(mode=moderngl.TRIANGLES, vertices=3)
+
+
+def run_bloom():
+    """Blur the scene through a mip chain and sum it back up; returns the half-size result."""
+    source = resolved_texture
+    for texture, framebuffer in bloom_levels:
+        source.use(0)
+        bloom_down_program["texel"].value = (1.0 / source.width, 1.0 / source.height)
+        run_fullscreen(bloom_down_vao, framebuffer)
+        source = texture
+
+    ctx.enable(moderngl.BLEND)
+    ctx.blend_func = moderngl.ONE, moderngl.ONE
+    for (coarse, _), (_, finer_fbo) in zip(bloom_levels[:0:-1], bloom_levels[-2::-1], strict=True):
+        coarse.use(0)
+        bloom_up_program["texel"].value = (1.0 / coarse.width, 1.0 / coarse.height)
+        run_fullscreen(bloom_up_vao, finer_fbo)
+    ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
+    ctx.disable(moderngl.BLEND)
+    return bloom_levels[0][0]
+
+
+def meter_exposure(delta_time):
+    """Ease the exposure toward middle grey over the scene's geometric mean luminance."""
+    if auto_exposure:
+        resolved_texture.use(0)
+        run_fullscreen(meter_vao, meter_fbo)
+        meter_texture.build_mipmaps()
+    meter_texture.use(0)
+    exposure_targets[0][0].use(1)
+    exposure_program["metered"].value = int(auto_exposure)
+    exposure_program["compensation"].value = 2.0**exposure_ev
+    blend = 1.0 - math.exp(-delta_time / EXPOSURE_ADAPT_SECONDS) if auto_exposure else 1.0
+    exposure_program["blend"].value = blend
+    run_fullscreen(exposure_vao, exposure_targets[1][1])
+    exposure_targets.reverse()
+
+
+def post_process(width, height, delta_time):
+    """Resolve the HDR frame, meter it, add bloom and tonemap it onto the screen."""
+    ctx.copy_framebuffer(resolved_fbo, hdr_fbo)
+    ctx.disable(moderngl.DEPTH_TEST | moderngl.BLEND)
+    meter_exposure(delta_time)
+    bloom_texture = run_bloom() if show_bloom else resolved_texture
+
     ctx.screen.use()
     ctx.viewport = (0, 0, width, height)
-    ctx.disable(moderngl.DEPTH_TEST | moderngl.BLEND)
     resolved_texture.use(0)
     bloom_texture.use(2)
-    tonemap_program["exposure"].value = exposure
-    tonemap_program["bloom_strength"].value = bloom_strength
+    exposure_targets[0][0].use(EXPOSURE_TEXTURE_UNIT)
+    tonemap_program["bloom_strength"].value = BLOOM_STRENGTH if show_bloom else 0.0
     tonemap_vao.render(mode=moderngl.TRIANGLES, vertices=3)
     ctx.enable(moderngl.DEPTH_TEST | moderngl.BLEND)
 
@@ -2305,6 +2396,20 @@ def draw_body_entry(body_index):
         toggle_follow_selected()
 
 
+def draw_lighting_options():
+    global show_bloom, auto_exposure, exposure_ev
+
+    heading("Lighting")
+    if begin_form("lighting"):
+        form_row("Bloom")
+        _, show_bloom = imgui.checkbox("##bloom", show_bloom)
+        form_row("Auto exposure")
+        _, auto_exposure = imgui.checkbox("##auto_exposure", auto_exposure)
+        form_row("Exposure")
+        _, exposure_ev = imgui.slider_float("##exposure", exposure_ev, -10.0, 4.0, "%+.1f EV")
+        imgui.end_table()
+
+
 def draw_view_tab():
     global show_trails, show_planets, star_scale, planet_scale
 
@@ -2320,6 +2425,8 @@ def draw_view_tab():
         form_row("Planet size")
         _, planet_scale = imgui.slider_float("##planet_scale", planet_scale, 0.25, 4.0, "×%.2f")
         imgui.end_table()
+
+    draw_lighting_options()
 
     heading("Camera")
     if begin_form("camera"):
@@ -2658,7 +2765,7 @@ def draw_background(projection, view, width, height, far_plane):
             vao.render(mode=moderngl.POINTS)
 
 
-def draw_scene(projection, view, far_plane, width, height, current_time):
+def draw_scene(projection, view, far_plane, width, height, current_time, delta_time):
     mvp = gl_matrix(projection @ view)
     point_program["mvp"].write(mvp)
     line_program["mvp"].write(mvp)
@@ -2670,7 +2777,8 @@ def draw_scene(projection, view, far_plane, width, height, current_time):
     background_exposure = REFERENCE_EXPOSURE
     point_program["exposure"].value = background_exposure
     nebula_program["exposure"].value = background_exposure
-    line_program["exposure"].value = exposure
+    line_program["exposure"].value = EXPOSURE_TEXTURE_UNIT
+    exposure_targets[0][0].use(EXPOSURE_TEXTURE_UNIT)
 
     ctx.screen.use()
     ctx.clear(0.0, 0.0, 0.0, 1.0)
@@ -2694,8 +2802,7 @@ def draw_scene(projection, view, far_plane, width, height, current_time):
         finally:
             ctx.depth_mask = True
 
-    ctx.copy_framebuffer(resolved_fbo, hdr_fbo)
-    tonemap(width, height, resolved_texture, 0.0)
+    post_process(width, height, delta_time)
     draw_system_labels(projection, view, width, height)
 
 
@@ -2732,6 +2839,17 @@ def release_gl_resources():
     for gl_object in (
         tonemap_vao,
         tonemap_program,
+        bloom_down_vao,
+        bloom_down_program,
+        bloom_up_vao,
+        bloom_up_program,
+        meter_vao,
+        meter_program,
+        meter_fbo,
+        meter_texture,
+        exposure_vao,
+        exposure_program,
+        *(gl_object for target in exposure_targets for gl_object in target),
         label_vao,
         nebula_vao,
         body_vao,
@@ -2787,7 +2905,7 @@ try:
         projection, view, far_plane = camera_matrices(
             shown_positions, shown_radii, scene_pixels / height
         )
-        draw_scene(projection, view, far_plane, scene_pixels, height, current_time)
+        draw_scene(projection, view, far_plane, scene_pixels, height, current_time, delta_time)
         if ui_mode != "none":
             draw_selection_marker(projection, view, scene_width, window_height)
         end_ui_frame()

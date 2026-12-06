@@ -5,7 +5,7 @@ in vec2 uv;
 uniform sampler2D hdr;
 uniform sampler2D bloom;
 uniform float bloom_strength;
-uniform float exposure;
+uniform sampler2D exposure;
 
 out vec4 frag_color;
 
@@ -19,6 +19,7 @@ vec3 linear_to_srgb(vec3 c) {
 }
 
 void main() {
-    vec3 color = mix(texture(hdr, uv).rgb, texture(bloom, uv).rgb, bloom_strength);
-    frag_color = vec4(linear_to_srgb(aces(max(color, 0.0) * exposure)), 1.0);
+    vec3 glare = texture(bloom, uv).rgb / float(BLOOM_LEVELS);
+    vec3 color = mix(texture(hdr, uv).rgb, glare, bloom_strength);
+    frag_color = vec4(linear_to_srgb(aces(max(color, 0.0) * texelFetch(exposure, ivec2(0), 0).r)), 1.0);
 }
