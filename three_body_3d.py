@@ -1364,7 +1364,7 @@ bloom_up_program, bloom_up_vao = fullscreen_program(BLOOM_UP_FRAGMENT_SHADER, so
 meter_program, meter_vao = fullscreen_program(METER_FRAGMENT_SHADER, hdr=0)
 exposure_program, exposure_vao = fullscreen_program(EXPOSURE_FRAGMENT_SHADER, meter=0, previous=1)
 
-meter_texture = ctx.texture((METER_SIZE, METER_SIZE), 2, dtype="f4")
+meter_texture = ctx.texture((METER_SIZE, METER_SIZE), 2, dtype="f2")
 meter_texture.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
 meter_fbo = ctx.framebuffer(color_attachments=[meter_texture])
 exposure_program["meter_level"].value = math.log2(METER_SIZE)
