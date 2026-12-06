@@ -67,6 +67,7 @@ show_planets = True
 show_trails = True
 show_shadows = True
 show_star_colour = True
+show_planetshine = True
 show_bloom = True
 auto_exposure = True
 exposure_ev = 0.0
@@ -1103,6 +1104,16 @@ body_color_array = np.asarray(body_colors, dtype=np.float32)
 star_light_data = np.zeros((MAX_STAR_LIGHTS, 4), dtype=np.float32)
 star_light_color_data = np.zeros((MAX_STAR_LIGHTS, 4), dtype=np.float32)
 star_radius_data = np.zeros(MAX_STAR_LIGHTS, dtype=np.float32)
+# Mean linear reflectance of each planet's palette colour; stars reflect nothing.
+body_albedos = np.mean(
+    np.where(
+        body_color_array <= 0.04045,
+        body_color_array / 12.92,
+        ((body_color_array + 0.055) / 1.055) ** 2.4,
+    ),
+    axis=1,
+)
+body_albedos[:NUM_STARS] = 0.0
 LIGHT_TABLE_UNIT = 1
 light_table_texture = ctx.texture((LIGHT_TABLE_WIDTH, NUM_BODIES), 4, dtype="f4")
 light_table_texture.filter = (moderngl.NEAREST, moderngl.NEAREST)
@@ -2409,12 +2420,15 @@ def draw_body_entry(body_index):
 
 
 def draw_lighting_options():
-    global show_shadows, show_star_colour, show_bloom, auto_exposure, exposure_ev
+    global show_shadows, show_planetshine, show_star_colour, show_bloom
+    global auto_exposure, exposure_ev
 
     heading("Lighting")
     if begin_form("lighting"):
         form_row("Shadows")
         _, show_shadows = imgui.checkbox("##shadows", show_shadows)
+        form_row("Planetshine")
+        _, show_planetshine = imgui.checkbox("##planetshine", show_planetshine)
         form_row("Star colour")
         _, show_star_colour = imgui.checkbox("##star_colour", show_star_colour)
         form_row("Bloom")
@@ -2740,7 +2754,14 @@ def write_body_instances(shown_positions, shown_radii):
         star_light_color_data[:NUM_STARS, :3] = blackbody_rgb(temperatures)
     else:
         star_light_color_data[:NUM_STARS, :3] = 1.0
-    table = build_light_table(shown_positions, shown_radii, star_luminosities, visible_body_count())
+    table = build_light_table(
+        shown_positions,
+        shown_radii,
+        star_luminosities,
+        visible_body_count(),
+        body_albedos if show_planetshine else None,
+        star_light_color_data[:NUM_STARS, :3],
+    )
     light_table_texture.write(table.tobytes())
 
     body_data = np.hstack(
@@ -2799,7 +2820,7 @@ def draw_scene(projection, view, far_plane, width, height, current_time, delta_t
     body_program["star_light_colors"].write(star_light_color_data.tobytes())
     body_program["star_radii"].write(star_radius_data.tobytes())
     body_program["use_shadows"].value = int(show_shadows)
-    body_program["use_bounce"].value = 0
+    body_program["use_bounce"].value = int(show_planetshine)
     light_table_texture.use(LIGHT_TABLE_UNIT)
     body_program["camera_position"].value = tuple(float(v) for v in camera_position)
     body_program["time"].value = float(current_time)

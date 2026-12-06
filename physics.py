@@ -150,7 +150,51 @@ def build_light_table(positions, radii, star_luminosities, count, albedos=None, 
     slots[:, : stars.shape[1], 2 : 2 + casters.shape[-1]] = casters
     slots[:, :, 10:] = 0.0
     table[:count, STAR_SLOT_TEXEL:BOUNCE_SLOT_TEXEL] = slots.reshape(count, -1, 4)
+
+    if albedos is not None:
+        bounce = reflected_irradiance(
+            positions[:count], radii[:count], albedos[:count], star_luminosities, star_colours
+        )
+        bounce[:n_stars] = 0.0
+        sources = strongest(bounce @ REC709_LUMA, BOUNCES_PER_RECEIVER)
+        picked = np.take_along_axis(bounce, np.maximum(sources, 0)[..., None], axis=1)
+        width = sources.shape[1]
+        texels = slice(BOUNCE_SLOT_TEXEL, BOUNCE_SLOT_TEXEL + 2 * width, 2)
+        table[:count, texels, 0] = sources
+        table[:count, BOUNCE_SLOT_TEXEL + 1 : BOUNCE_SLOT_TEXEL + 2 * width : 2, :3] = np.where(
+            sources[..., None] >= 0, picked, 0.0
+        )
     return table
+
+
+def lambert_phase(alpha):
+    """Brightness of a Lambert sphere at phase angle alpha, relative to full phase."""
+    return (np.sin(alpha) + (math.pi - alpha) * np.cos(alpha)) / math.pi
+
+
+def reflected_irradiance(positions, radii, albedos, star_luminosities, star_colours):
+    """Starlight body j reflects (as a Lambert sphere) onto body i's centre, shape (i, j, 3)."""
+    n_stars = len(star_luminosities)
+    to_star = positions[None, :n_stars] - positions[:, None]  # (source, star)
+    star_distance2 = np.maximum(np.einsum("jsx,jsx->js", to_star, to_star), 1e-30)
+    star_dir = to_star / np.sqrt(star_distance2)[..., None]
+    to_receiver = positions[:, None] - positions[None, :]  # (receiver, source)
+    receiver_distance2 = np.maximum(np.einsum("ijx,ijx->ij", to_receiver, to_receiver), 1e-30)
+    receiver_dir = to_receiver / np.sqrt(receiver_distance2)[..., None]
+
+    cos_phase = np.einsum("jsx,ijx->ijs", star_dir, receiver_dir)
+    phase = lambert_phase(np.arccos(np.clip(cos_phase, -1.0, 1.0)))
+    starlight = (star_luminosities / star_distance2)[
+        ..., None
+    ] * star_colours  # (source, star, rgb)
+    geometric_albedo = 2.0 * np.asarray(albedos) / 3.0
+    scale = geometric_albedo * radii**2  # (source,)
+    reflected = (
+        np.einsum("ijs,jsc->ijc", phase, starlight)
+        * (scale[None, :] / receiver_distance2)[..., None]
+    )
+    reflected[np.arange(len(positions)), np.arange(len(positions))] = 0.0
+    return reflected
 
 
 # ============================================================
