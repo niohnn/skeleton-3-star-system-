@@ -56,6 +56,8 @@ EXPOSURE_ADAPT_SECONDS = 0.5
 BLOOM_LEVELS = 6
 BLOOM_STRENGTH = 0.04
 METER_SIZE = 256
+ROCKY_SHELL = 1.03  # atmosphere top, in planet radii; camera_clearance keeps the camera outside
+GAS_SHELL = 1.04
 SUBJECT_LUMINANCE = 0.005  # metering ignores planet pixels darker than this (night side)
 
 # Simulation controls
@@ -68,6 +70,7 @@ show_trails = True
 show_shadows = True
 show_star_colour = True
 show_planetshine = True
+show_atmospheres = True
 show_bloom = True
 auto_exposure = True
 exposure_ev = 0.0
@@ -136,6 +139,13 @@ BODY_FRAGMENT_SHADER = load_shader(
 FULLSCREEN_VERTEX_SHADER = load_shader("fullscreen.vert")
 NEBULA_FRAGMENT_SHADER = load_shader(
     "nebula.frag", defines={"NUM_NEBULAE": NUM_NEBULAE}, include="display.glsl"
+)
+SHELL_DEFINES = {"ROCKY_SHELL": ROCKY_SHELL, "GAS_SHELL": GAS_SHELL}
+ATMOSPHERE_VERTEX_SHADER = load_shader("atmosphere.vert", defines=SHELL_DEFINES)
+ATMOSPHERE_FRAGMENT_SHADER = load_shader(
+    "atmosphere.frag",
+    defines={"MAX_STAR_LIGHTS": MAX_STAR_LIGHTS, **SHELL_DEFINES},
+    include="lighting.glsl",
 )
 TONEMAP_FRAGMENT_SHADER = load_shader("tonemap.frag", defines={"BLOOM_LEVELS": BLOOM_LEVELS})
 BLOOM_DOWN_FRAGMENT_SHADER = load_shader("bloom_down.frag")
@@ -1104,15 +1114,13 @@ body_color_array = np.asarray(body_colors, dtype=np.float32)
 star_light_data = np.zeros((MAX_STAR_LIGHTS, 4), dtype=np.float32)
 star_light_color_data = np.zeros((MAX_STAR_LIGHTS, 4), dtype=np.float32)
 star_radius_data = np.zeros(MAX_STAR_LIGHTS, dtype=np.float32)
-# Mean linear reflectance of each planet's palette colour; stars reflect nothing.
-body_albedos = np.mean(
-    np.where(
-        body_color_array <= 0.04045,
-        body_color_array / 12.92,
-        ((body_color_array + 0.055) / 1.055) ** 2.4,
-    ),
-    axis=1,
+linear_body_colors = np.where(
+    body_color_array <= 0.04045,
+    body_color_array / 12.92,
+    ((body_color_array + 0.055) / 1.055) ** 2.4,
 )
+# Mean linear reflectance of each planet's palette colour; stars reflect nothing.
+body_albedos = linear_body_colors.mean(axis=1)
 body_albedos[:NUM_STARS] = 0.0
 LIGHT_TABLE_UNIT = 1
 light_table_texture = ctx.texture((LIGHT_TABLE_WIDTH, NUM_BODIES), 4, dtype="f4")
@@ -1466,6 +1474,71 @@ def post_process(width, height, delta_time):
     tonemap_program["bloom_strength"].value = BLOOM_STRENGTH if show_bloom else 0.0
     tonemap_vao.render(mode=moderngl.TRIANGLES, vertices=3)
     ctx.enable(moderngl.DEPTH_TEST | moderngl.BLEND)
+
+
+# ============================================================
+# ATMOSPHERES
+# A shell around each planet with air, drawn after the opaque bodies: it adds the
+# scattered light and dims what lies behind by the transmittance.
+# ============================================================
+
+
+def fraction(values):
+    return values - np.floor(values)
+
+
+def has_atmosphere(seeds, is_gas):
+    """Gas giants always; rocky worlds by the same seed rules as their ocean colouring."""
+    seeds = seeds.astype(np.float32)
+    ocean_world = fraction(seeds * np.float32(3.7)) > 0.65
+    return (is_gas > 0.5) | ocean_world | (fraction(seeds * np.float32(9.1)) > 0.45)
+
+
+atmosphere_bodies = (
+    np.flatnonzero(has_atmosphere(body_seeds[NUM_STARS:], body_is_gas[NUM_STARS:])) + NUM_STARS
+)
+atmosphere_data = np.hstack(
+    [
+        atmosphere_bodies[:, None],
+        body_is_gas[atmosphere_bodies, None],
+        np.where(
+            body_is_gas[atmosphere_bodies, None] > 0.5, linear_body_colors[atmosphere_bodies], 1.0
+        ),
+    ]
+).astype(np.float32)
+
+atmosphere_program = ctx.program(
+    vertex_shader=ATMOSPHERE_VERTEX_SHADER, fragment_shader=ATMOSPHERE_FRAGMENT_SHADER
+)
+atmosphere_program["light_table"].value = LIGHT_TABLE_UNIT
+shell_vertices, shell_indices = create_sphere_mesh(48, 96)
+shell_buffer = ctx.buffer(shell_vertices.tobytes())
+shell_index_buffer = ctx.buffer(shell_indices.tobytes())
+atmosphere_buffer = ctx.buffer(atmosphere_data.tobytes())
+atmosphere_vao = ctx.vertex_array(
+    atmosphere_program,
+    [
+        (shell_buffer, "3f", "in_unit_position"),
+        (atmosphere_buffer, "1f 1f 3f /i", "in_body", "in_is_gas", "in_haze"),
+    ],
+    index_buffer=shell_index_buffer,
+    index_element_size=4,
+)
+
+
+def draw_atmospheres():
+    for name in ("view", "projection", "camera_position", "star_lights", "star_light_colors"):
+        atmosphere_program[name].write(body_program[name].read())
+    atmosphere_program["star_radii"].write(star_radius_data.tobytes())
+    atmosphere_program["use_shadows"].value = int(show_shadows)
+
+    ctx.enable(moderngl.CULL_FACE)
+    ctx.depth_mask = False
+    ctx.blend_func = moderngl.ONE, moderngl.SRC_ALPHA, moderngl.ZERO, moderngl.ONE
+    atmosphere_vao.render(mode=moderngl.TRIANGLES, instances=len(atmosphere_bodies))
+    ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA, moderngl.ZERO, moderngl.ONE
+    ctx.depth_mask = True
+    ctx.disable(moderngl.CULL_FACE)
 
 
 # ============================================================
@@ -2420,13 +2493,15 @@ def draw_body_entry(body_index):
 
 
 def draw_lighting_options():
-    global show_shadows, show_planetshine, show_star_colour, show_bloom
+    global show_shadows, show_planetshine, show_atmospheres, show_star_colour, show_bloom
     global auto_exposure, exposure_ev
 
     heading("Lighting")
     if begin_form("lighting"):
         form_row("Shadows")
         _, show_shadows = imgui.checkbox("##shadows", show_shadows)
+        form_row("Atmospheres")
+        _, show_atmospheres = imgui.checkbox("##atmospheres", show_atmospheres)
         form_row("Planetshine")
         _, show_planetshine = imgui.checkbox("##planetshine", show_planetshine)
         form_row("Star colour")
@@ -2787,7 +2862,8 @@ def camera_matrices(shown_positions, shown_radii, aspect):
     far_plane = max(200.0, float(np.max(body_distances + shown_radii)) + 100.0)
 
     count = visible_body_count()
-    nearest_surface = max(float(np.min(body_distances[:count] - shown_radii[:count])), 1e-5)
+    shells = shown_radii[:count] * GAS_SHELL
+    nearest_surface = max(float(np.min(body_distances[:count] - shells)), 1e-5)
     near_plane = max(1e-5, min(0.01, nearest_surface * 0.25))
 
     projection = perspective(FOV_DEGREES, aspect, near_plane, far_plane)
@@ -2843,6 +2919,8 @@ def draw_scene(projection, view, far_plane, width, height, current_time, delta_t
     ctx.disable(moderngl.BLEND)
     body_vao.render(mode=moderngl.TRIANGLES, vertices=len(sphere_indices), instances=count)
     ctx.enable(moderngl.BLEND)
+    if show_atmospheres and show_planets:
+        draw_atmospheres()
 
     # Trails test against the finished body depth buffer without writing to it.
     if show_trails:
@@ -2916,6 +2994,11 @@ def release_gl_resources():
         line_program,
         body_program,
         light_table_texture,
+        atmosphere_vao,
+        atmosphere_program,
+        atmosphere_buffer,
+        shell_buffer,
+        shell_index_buffer,
     ):
         gl_object.release()
     ctx.release()
