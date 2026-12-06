@@ -62,8 +62,16 @@ float nebula_blob(vec3 ray, vec4 center_radius, vec4 tint) {
     vec3 sample_position = camera_position + ray * t;
     vec3 q = (sample_position - center) / radius;
 
-    float edge = 1.0 - smoothstep(0.55, 1.0, length(q));
+    // Outside the blob edge is 0, so skip the noise; most pixels miss every blob.
+    float distance_to_center = length(q);
+    if (distance_to_center >= 1.0) {
+        return 0.0;
+    }
+    float edge = 1.0 - smoothstep(0.55, 1.0, distance_to_center);
     float clouds = smoothstep(0.32, 0.68, fbm(q * 4.0 + center));
+    if (clouds <= 0.0) {
+        return 0.0;
+    }
     float wisps = smoothstep(0.42, 0.74, fbm(q * 9.0 + center * 1.7));
 
     float density = edge * clouds * (0.65 + 0.35 * wisps);

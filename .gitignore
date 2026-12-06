@@ -35,3 +35,9 @@ Thumbs.db
 
 # Claude Code local settings
 .claude/settings.local.json
+
+# Stills saved with F12
+captures/
+
+# Study plots
+studies/out/
