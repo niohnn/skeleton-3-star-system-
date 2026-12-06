@@ -27,6 +27,57 @@ def luminosity(masses):
 
 
 # ============================================================
+# STARLIGHT
+# ============================================================
+
+SUN_TEMPERATURE_K = 5772.0
+SUN_RADIUS_AU = 0.00465047
+PLANCK_C2 = 1.4387769e-2  # hc/k in m K
+REC709_LUMA = np.array([0.2126, 0.7152, 0.0722])
+XYZ_TO_LINEAR_SRGB = np.array(
+    [
+        [3.2406, -1.5372, -0.4986],
+        [-0.9689, 1.8758, 0.0415],
+        [0.0557, -0.2040, 1.0570],
+    ]
+)
+
+
+def star_temperature(masses, radii_au):
+    """Effective temperature in K from L = 4 pi R^2 sigma T^4, relative to the Sun."""
+    radii = np.maximum(np.asarray(radii_au, dtype=np.float64) / SUN_RADIUS_AU, 1e-12)
+    return SUN_TEMPERATURE_K * (luminosity(masses) / radii**2) ** 0.25
+
+
+def _lobe(wavelength, mean, left, right):
+    sigma = np.where(wavelength < mean, left, right)
+    return np.exp(-0.5 * ((wavelength - mean) / sigma) ** 2)
+
+
+def _cie_1931(wavelength):
+    """Colour matching functions, multi-lobe fit of Wyman, Sloan and Shirley (2013)."""
+    x = (
+        1.056 * _lobe(wavelength, 599.8, 37.9, 31.0)
+        + 0.362 * _lobe(wavelength, 442.0, 16.0, 26.7)
+        - 0.065 * _lobe(wavelength, 501.1, 20.4, 26.2)
+    )
+    y = 0.821 * _lobe(wavelength, 568.8, 46.9, 40.5) + 0.286 * _lobe(wavelength, 530.9, 16.3, 31.1)
+    z = 1.217 * _lobe(wavelength, 437.0, 11.8, 36.0) + 0.681 * _lobe(wavelength, 459.0, 26.0, 13.8)
+    return np.stack([x, y, z], axis=-1)
+
+
+def blackbody_rgb(temperatures):
+    """Linear Rec. 709 colour of a blackbody, scaled to unit luminance."""
+    wavelength = np.arange(380.0, 781.0, 5.0)
+    temperatures = np.atleast_1d(np.asarray(temperatures, dtype=np.float64))
+    metres = wavelength * 1e-9
+    planck = metres**-5 / np.expm1(PLANCK_C2 / (metres[None, :] * temperatures[:, None]))
+    xyz = planck @ _cie_1931(wavelength)
+    rgb = np.maximum(xyz @ XYZ_TO_LINEAR_SRGB.T, 0.0)
+    return rgb / (rgb @ REC709_LUMA)[:, None]
+
+
+# ============================================================
 # GRAVITY
 # ============================================================
 
