@@ -24,6 +24,7 @@ flat out float body_is_gas;
 flat out float body_seed;
 flat out float body_angle;
 flat out vec3 body_rotation_axis;
+flat out int body_index;
 
 vec3 displaced(vec3 p, float seed, float rough) {
     return p * (1.0 + rough * (terrain_height(p, seed) - 0.5) * 2.0);
@@ -73,6 +74,7 @@ void main() {
     body_seed = in_seed;
     body_angle = in_rotation_angle;
     body_rotation_axis = axis;
+    body_index = gl_InstanceID;
 
     gl_Position = projection * view * vec4(world_position, 1.0);
 }

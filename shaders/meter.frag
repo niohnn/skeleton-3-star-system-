@@ -6,8 +6,11 @@ uniform sampler2D hdr;
 
 out vec4 frag_color;
 
-// Log luminance; its mipmap average gives the geometric mean scene luminance.
+// Lit planet pixels only (alpha is the planet coverage), so empty sky and clipped stars do
+// not set the exposure: (log luminance, weight). Their mipmap average gives the geometric mean.
 void main() {
-    float luminance = dot(texture(hdr, uv).rgb, vec3(0.2126, 0.7152, 0.0722));
-    frag_color = vec4(log(max(luminance, 0.002)), 0.0, 0.0, 1.0);
+    vec4 pixel = texture(hdr, uv);
+    float luminance = dot(pixel.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float lit = pixel.a * step(SUBJECT_LUMINANCE, luminance);
+    frag_color = vec4(log(max(luminance, SUBJECT_LUMINANCE)) * lit, lit, 0.0, 1.0);
 }

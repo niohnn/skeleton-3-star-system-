@@ -20,14 +20,18 @@ from physics import (
     C_AU_PER_YEAR,
     DAYS_PER_YEAR,
     INTEGRATORS,
+    LIGHT_TABLE_WIDTH,
     SOLAR_MASS_KG,
     G,
+    blackbody_rgb,
+    build_light_table,
     figure_eight_stars,
     hierarchical_triple_stars,
     lagrange_triangle_stars,
     luminosity,
     pythagorean_stars,
     sphere_radius_au,
+    star_temperature,
 )
 
 # ============================================================
@@ -52,6 +56,7 @@ EXPOSURE_ADAPT_SECONDS = 0.5
 BLOOM_LEVELS = 6
 BLOOM_STRENGTH = 0.04
 METER_SIZE = 256
+SUBJECT_LUMINANCE = 0.005  # metering ignores planet pixels darker than this (night side)
 
 # Simulation controls
 paused = False
@@ -60,6 +65,8 @@ star_scale = 1.0
 planet_scale = 1.0
 show_planets = True
 show_trails = True
+show_shadows = True
+show_star_colour = True
 show_bloom = True
 auto_exposure = True
 exposure_ev = 0.0
@@ -121,7 +128,9 @@ LINE_VERTEX_SHADER = load_shader("line.vert")
 LINE_FRAGMENT_SHADER = load_shader("line.frag", include="display.glsl")
 BODY_VERTEX_SHADER = load_shader("body.vert", include="body_noise.glsl")
 BODY_FRAGMENT_SHADER = load_shader(
-    "body.frag", defines={"MAX_STAR_LIGHTS": MAX_STAR_LIGHTS}, include="body_noise.glsl"
+    "body.frag",
+    defines={"MAX_STAR_LIGHTS": MAX_STAR_LIGHTS},
+    include=["body_noise.glsl", "display.glsl", "lighting.glsl"],
 )
 FULLSCREEN_VERTEX_SHADER = load_shader("fullscreen.vert")
 NEBULA_FRAGMENT_SHADER = load_shader(
@@ -130,7 +139,7 @@ NEBULA_FRAGMENT_SHADER = load_shader(
 TONEMAP_FRAGMENT_SHADER = load_shader("tonemap.frag", defines={"BLOOM_LEVELS": BLOOM_LEVELS})
 BLOOM_DOWN_FRAGMENT_SHADER = load_shader("bloom_down.frag")
 BLOOM_UP_FRAGMENT_SHADER = load_shader("bloom_up.frag")
-METER_FRAGMENT_SHADER = load_shader("meter.frag")
+METER_FRAGMENT_SHADER = load_shader("meter.frag", defines={"SUBJECT_LUMINANCE": SUBJECT_LUMINANCE})
 EXPOSURE_FRAGMENT_SHADER = load_shader("exposure.frag")
 
 # ============================================================
@@ -1093,9 +1102,11 @@ label_vao = ctx.vertex_array(label_program, [])
 body_color_array = np.asarray(body_colors, dtype=np.float32)
 star_light_data = np.zeros((MAX_STAR_LIGHTS, 4), dtype=np.float32)
 star_light_color_data = np.zeros((MAX_STAR_LIGHTS, 4), dtype=np.float32)
-star_light_color_data[:NUM_STARS, :3] = body_color_array[:NUM_STARS]
-body_program["star_count"].value = NUM_STARS
-body_program["star_light_colors"].write(star_light_color_data.tobytes())
+star_radius_data = np.zeros(MAX_STAR_LIGHTS, dtype=np.float32)
+LIGHT_TABLE_UNIT = 1
+light_table_texture = ctx.texture((LIGHT_TABLE_WIDTH, NUM_BODIES), 4, dtype="f4")
+light_table_texture.filter = (moderngl.NEAREST, moderngl.NEAREST)
+body_program["light_table"].value = LIGHT_TABLE_UNIT
 
 # ============================================================
 # SYSTEM LABELS (PIL-rendered textures drawn as screen-space quads)
@@ -1334,7 +1345,7 @@ bloom_up_program, bloom_up_vao = fullscreen_program(BLOOM_UP_FRAGMENT_SHADER, so
 meter_program, meter_vao = fullscreen_program(METER_FRAGMENT_SHADER, hdr=0)
 exposure_program, exposure_vao = fullscreen_program(EXPOSURE_FRAGMENT_SHADER, meter=0, previous=1)
 
-meter_texture = ctx.texture((METER_SIZE, METER_SIZE), 1, dtype="f2")
+meter_texture = ctx.texture((METER_SIZE, METER_SIZE), 2, dtype="f4")
 meter_texture.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
 meter_fbo = ctx.framebuffer(color_attachments=[meter_texture])
 exposure_program["meter_level"].value = math.log2(METER_SIZE)
@@ -1431,6 +1442,7 @@ def meter_exposure(delta_time):
 def post_process(width, height, delta_time):
     """Resolve the HDR frame, meter it, add bloom and tonemap it onto the screen."""
     ctx.copy_framebuffer(resolved_fbo, hdr_fbo)
+    ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
     ctx.disable(moderngl.DEPTH_TEST | moderngl.BLEND)
     meter_exposure(delta_time)
     bloom_texture = run_bloom() if show_bloom else resolved_texture
@@ -2397,10 +2409,14 @@ def draw_body_entry(body_index):
 
 
 def draw_lighting_options():
-    global show_bloom, auto_exposure, exposure_ev
+    global show_shadows, show_star_colour, show_bloom, auto_exposure, exposure_ev
 
     heading("Lighting")
     if begin_form("lighting"):
+        form_row("Shadows")
+        _, show_shadows = imgui.checkbox("##shadows", show_shadows)
+        form_row("Star colour")
+        _, show_star_colour = imgui.checkbox("##star_colour", show_star_colour)
         form_row("Bloom")
         _, show_bloom = imgui.checkbox("##bloom", show_bloom)
         form_row("Auto exposure")
@@ -2715,9 +2731,17 @@ def write_body_instances(shown_positions, shown_radii):
         rotation_phases + 2.0 * math.pi * simulation_years / rotation_period_years
     ) % (2.0 * math.pi)
 
+    star_luminosities = luminosity(np.maximum(masses[:NUM_STARS], MIN_MASS_SOLAR))
     star_light_data[:NUM_STARS, :3] = shown_positions[:NUM_STARS]
-    # Mass-luminosity relation L ~ M^3.5.
-    star_light_data[:NUM_STARS, 3] = luminosity(np.maximum(masses[:NUM_STARS], MIN_MASS_SOLAR))
+    star_light_data[:NUM_STARS, 3] = star_luminosities
+    star_radius_data[:NUM_STARS] = collision_radii[:NUM_STARS]
+    if show_star_colour:
+        temperatures = star_temperature(masses[:NUM_STARS], collision_radii[:NUM_STARS])
+        star_light_color_data[:NUM_STARS, :3] = blackbody_rgb(temperatures)
+    else:
+        star_light_color_data[:NUM_STARS, :3] = 1.0
+    table = build_light_table(shown_positions, shown_radii, star_luminosities, visible_body_count())
+    light_table_texture.write(table.tobytes())
 
     body_data = np.hstack(
         [
@@ -2772,6 +2796,11 @@ def draw_scene(projection, view, far_plane, width, height, current_time, delta_t
     body_program["view"].write(gl_matrix(view))
     body_program["projection"].write(gl_matrix(projection))
     body_program["star_lights"].write(star_light_data.tobytes())
+    body_program["star_light_colors"].write(star_light_color_data.tobytes())
+    body_program["star_radii"].write(star_radius_data.tobytes())
+    body_program["use_shadows"].value = int(show_shadows)
+    body_program["use_bounce"].value = 0
+    light_table_texture.use(LIGHT_TABLE_UNIT)
     body_program["camera_position"].value = tuple(float(v) for v in camera_position)
     body_program["time"].value = float(current_time)
     background_exposure = REFERENCE_EXPOSURE
@@ -2784,11 +2813,15 @@ def draw_scene(projection, view, far_plane, width, height, current_time, delta_t
     ctx.clear(0.0, 0.0, 0.0, 1.0)
     ensure_render_targets(width, height)
     hdr_fbo.use()
-    hdr_fbo.clear(0.0, 0.0, 0.0, 1.0)
+    hdr_fbo.clear(0.0, 0.0, 0.0, 0.0)
+    # Blended draws leave alpha alone; opaque planets write 1 there for the exposure meter.
+    ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA, moderngl.ZERO, moderngl.ONE
     draw_background(projection, view, width, height, far_plane)
 
     count = visible_body_count()
+    ctx.disable(moderngl.BLEND)
     body_vao.render(mode=moderngl.TRIANGLES, vertices=len(sphere_indices), instances=count)
+    ctx.enable(moderngl.BLEND)
 
     # Trails test against the finished body depth buffer without writing to it.
     if show_trails:
@@ -2861,6 +2894,7 @@ def release_gl_resources():
         point_program,
         line_program,
         body_program,
+        light_table_texture,
     ):
         gl_object.release()
     ctx.release()

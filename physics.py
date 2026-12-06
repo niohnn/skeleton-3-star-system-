@@ -77,6 +77,82 @@ def blackbody_rgb(temperatures):
     return rgb / (rgb @ REC709_LUMA)[:, None]
 
 
+# Per-body rows of the renderer's light table (RGBA texels):
+#   texel 0: centre xyz, radius
+#   star slot k, texels 1+3k..3+3k: star, occluder count, occluders 0..7, 0, 0
+#   bounce slot b, texels 13+2b and 14+2b: source body, 0, 0, 0 / irradiance rgb, 0
+STARS_PER_RECEIVER = 4
+OCCLUDERS_PER_STAR = 8
+BOUNCES_PER_RECEIVER = 4
+STAR_SLOT_TEXEL = 1
+BOUNCE_SLOT_TEXEL = STAR_SLOT_TEXEL + 3 * STARS_PER_RECEIVER
+LIGHT_TABLE_WIDTH = BOUNCE_SLOT_TEXEL + 2 * BOUNCES_PER_RECEIVER
+
+
+def strongest(values, k):
+    """Indices of the k largest values per row, largest first; -1 where a value is not > 0."""
+    k = min(k, values.shape[1])
+    order = np.argsort(-values, axis=1)[:, :k]
+    return np.where(np.take_along_axis(values, order, axis=1) > 0.0, order, -1)
+
+
+def shadow_casters(positions, radii, receivers, stars, count):
+    """For each (receiver, star) pair, the bodies that may cut the line between them."""
+    start = positions[receivers][:, None, :]
+    axis = positions[np.maximum(stars, 0)] - start
+    length2 = np.maximum(np.einsum("rkx,rkx->rk", axis, axis), 1e-30)
+    relative = positions[None, None, :count] - start[:, :, None, :]
+    t = np.einsum("rkjx,rkx->rkj", relative, axis) / length2[..., None]
+    miss = relative - t[..., None] * axis[:, :, None, :]
+    gap = np.linalg.norm(miss, axis=-1) - radii[None, None, :count]
+    reach = np.maximum(radii[receivers][:, None], radii[np.maximum(stars, 0)])
+    body = np.arange(count)
+    casts = (
+        (t > 0.0)
+        & (t < 1.0)
+        & (gap < reach[..., None])
+        & (radii[None, None, :count] > 0.0)
+        & (body[None, None, :] != receivers[:, None, None])
+        & (body[None, None, :] != stars[..., None])
+        & (stars[..., None] >= 0)
+    )
+    key = np.where(casts, gap, np.inf)
+    k = min(OCCLUDERS_PER_STAR, count)
+    order = np.argsort(key, axis=-1)[..., :k]
+    chosen = np.where(np.isfinite(np.take_along_axis(key, order, axis=-1)), order, -1)
+    return chosen, casts.sum(axis=-1).clip(max=k)
+
+
+def build_light_table(positions, radii, star_luminosities, count, albedos=None, star_colours=None):
+    """Per-body light and shadow-caster lists for the renderer; bodies past count take no part."""
+    positions = np.asarray(positions, dtype=np.float64)
+    radii = np.asarray(radii, dtype=np.float64)
+    table = np.zeros((len(positions), LIGHT_TABLE_WIDTH, 4), dtype=np.float32)
+    table[:, 0, :3] = positions
+    table[:, 0, 3] = radii
+    table[:, STAR_SLOT_TEXEL::3, 0] = -1.0
+    table[:, BOUNCE_SLOT_TEXEL:LIGHT_TABLE_WIDTH:2, 0] = -1.0
+
+    n_stars = min(len(star_luminosities), count)
+    receivers = np.arange(count)
+    to_star = positions[None, :n_stars] - positions[:count, None]
+    irradiance = star_luminosities[None, :n_stars] / np.maximum(
+        np.einsum("rsx,rsx->rs", to_star, to_star), 1e-30
+    )
+    irradiance[receivers[:n_stars], receivers[:n_stars]] = 0.0
+    stars = strongest(irradiance, STARS_PER_RECEIVER)
+    casters, caster_counts = shadow_casters(positions, radii, receivers, stars, count)
+
+    slots = np.full((count, STARS_PER_RECEIVER, 12), -1.0, dtype=np.float32)
+    slots[:, : stars.shape[1], 0] = stars
+    slots[:, :, 1] = 0.0
+    slots[:, : stars.shape[1], 1] = caster_counts
+    slots[:, : stars.shape[1], 2 : 2 + casters.shape[-1]] = casters
+    slots[:, :, 10:] = 0.0
+    table[:count, STAR_SLOT_TEXEL:BOUNCE_SLOT_TEXEL] = slots.reshape(count, -1, 4)
+    return table
+
+
 # ============================================================
 # GRAVITY
 # ============================================================

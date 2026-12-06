@@ -14,8 +14,9 @@ out vec4 frag_color;
 // One texel: the exposure, eased toward middle grey over the metered mean luminance.
 void main() {
     float target = reference;
-    if (metered == 1) {
-        float mean_log = textureLod(meter, vec2(0.5), meter_level).r;
+    vec2 subject = textureLod(meter, vec2(0.5), meter_level).rg;
+    if (metered == 1 && subject.g > 1e-5) {
+        float mean_log = subject.r / subject.g;
         target *= clamp(0.18 / exp(mean_log) / reference, metered_range.x, metered_range.y);
     }
     target *= compensation;
