@@ -12,6 +12,6 @@ void main() {
     vec2 position = positions[gl_VertexID];
     uv = position * 0.5 + 0.5;
 
-    // Place the backdrop far behind the stars and bodies.
+    // The nebula backdrop sits far behind the stars and bodies; post passes ignore depth.
     gl_Position = vec4(position, 0.999, 1.0);
 }

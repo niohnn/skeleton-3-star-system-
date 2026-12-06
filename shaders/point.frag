@@ -1,5 +1,6 @@
 #version 330
 in vec3 vertex_color;
+uniform float exposure;
 out vec4 frag_color;
 
 void main() {
@@ -12,5 +13,5 @@ void main() {
     float glow = exp(-radius * radius * 5.0) * 0.35;
     float alpha = max(core, glow);
 
-    frag_color = vec4(vertex_color * (core + glow), alpha);
+    frag_color = vec4(scene_radiance(vertex_color * (core + glow), exposure), alpha);
 }

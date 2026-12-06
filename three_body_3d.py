@@ -45,6 +45,8 @@ FOV_DEGREES = 60.0
 WORLD_UP = np.array([0.0, 1.0, 0.0])
 MAX_STAR_LIGHTS = 32
 NUM_NEBULAE = 32
+HDR_SAMPLES = 4
+REFERENCE_EXPOSURE = 1.8  # a sunlit Lambert surface at 1 AU lands near middle grey
 
 # Simulation controls
 paused = False
@@ -94,27 +96,30 @@ PICK_PIXELS = 9.0  # bodies smaller than this on screen are still clickable
 SHADER_DIR = Path(__file__).resolve().parent / "shaders"
 
 
-def load_shader(name, defines=None, include=None):
-    """Read shaders/<name>; #defines and an included snippet go right after #version."""
+def load_shader(name, defines=None, include=()):
+    """Read shaders/<name>; #defines and included snippets go right after #version."""
     version, _, body = (SHADER_DIR / name).read_text().partition("\n")
     header = "".join(f"#define {key} {value}\n" for key, value in (defines or {}).items())
-    if include is not None:
-        header += (SHADER_DIR / include).read_text()
+    for snippet in [include] if isinstance(include, str) else include:
+        header += (SHADER_DIR / snippet).read_text()
     return f"{version}\n{header}{body}"
 
 
 LABEL_VERTEX_SHADER = load_shader("label.vert")
 LABEL_FRAGMENT_SHADER = load_shader("label.frag")
 POINT_VERTEX_SHADER = load_shader("point.vert")
-POINT_FRAGMENT_SHADER = load_shader("point.frag")
+POINT_FRAGMENT_SHADER = load_shader("point.frag", include="display.glsl")
 LINE_VERTEX_SHADER = load_shader("line.vert")
-LINE_FRAGMENT_SHADER = load_shader("line.frag")
+LINE_FRAGMENT_SHADER = load_shader("line.frag", include="display.glsl")
 BODY_VERTEX_SHADER = load_shader("body.vert", include="body_noise.glsl")
 BODY_FRAGMENT_SHADER = load_shader(
     "body.frag", defines={"MAX_STAR_LIGHTS": MAX_STAR_LIGHTS}, include="body_noise.glsl"
 )
-NEBULA_VERTEX_SHADER = load_shader("nebula.vert")
-NEBULA_FRAGMENT_SHADER = load_shader("nebula.frag", defines={"NUM_NEBULAE": NUM_NEBULAE})
+FULLSCREEN_VERTEX_SHADER = load_shader("fullscreen.vert")
+NEBULA_FRAGMENT_SHADER = load_shader(
+    "nebula.frag", defines={"NUM_NEBULAE": NUM_NEBULAE}, include="display.glsl"
+)
+TONEMAP_FRAGMENT_SHADER = load_shader("tonemap.frag")
 
 # ============================================================
 # CENTRAL TRINARY
@@ -1035,7 +1040,7 @@ if not glfw.init():
     raise RuntimeError("Could not initialize GLFW.")
 
 glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
-glfw.window_hint(glfw.SAMPLES, 8)
+glfw.window_hint(glfw.SAMPLES, 0)  # the scene is multisampled in its own HDR buffer
 glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 3)
 glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 3)
 
@@ -1061,7 +1066,7 @@ point_program = ctx.program(
 body_program = ctx.program(vertex_shader=BODY_VERTEX_SHADER, fragment_shader=BODY_FRAGMENT_SHADER)
 line_program = ctx.program(vertex_shader=LINE_VERTEX_SHADER, fragment_shader=LINE_FRAGMENT_SHADER)
 nebula_program = ctx.program(
-    vertex_shader=NEBULA_VERTEX_SHADER, fragment_shader=NEBULA_FRAGMENT_SHADER
+    vertex_shader=FULLSCREEN_VERTEX_SHADER, fragment_shader=NEBULA_FRAGMENT_SHADER
 )
 label_program = ctx.program(
     vertex_shader=LABEL_VERTEX_SHADER, fragment_shader=LABEL_FRAGMENT_SHADER
@@ -1294,6 +1299,60 @@ body_vao = ctx.vertex_array(
     index_buffer=sphere_index_buffer,
     index_element_size=4,
 )
+
+# ============================================================
+# LIGHTING AND POST-PROCESSING
+# The scene renders into a multisampled float buffer in linear radiance; the
+# tonemap pass turns it into display colour. Labels and the UI draw afterwards.
+# ============================================================
+
+tonemap_program = ctx.program(
+    vertex_shader=FULLSCREEN_VERTEX_SHADER, fragment_shader=TONEMAP_FRAGMENT_SHADER
+)
+tonemap_program["hdr"].value = 0
+tonemap_program["bloom"].value = 2
+tonemap_vao = ctx.vertex_array(tonemap_program, [])
+
+exposure = REFERENCE_EXPOSURE
+render_size = None
+render_targets = []
+
+
+def release_render_targets():
+    for gl_object in render_targets:
+        gl_object.release()
+    render_targets.clear()
+
+
+def ensure_render_targets(width, height):
+    """(Re)create the HDR targets when the scene size changes."""
+    global render_size, hdr_fbo, resolved_texture, resolved_fbo
+
+    if render_size == (width, height):
+        return
+    release_render_targets()
+    render_size = (width, height)
+    samples = min(HDR_SAMPLES, ctx.max_samples)
+    hdr_color = ctx.renderbuffer((width, height), 4, samples=samples, dtype="f2")
+    hdr_depth = ctx.depth_renderbuffer((width, height), samples=samples)
+    hdr_fbo = ctx.framebuffer(color_attachments=[hdr_color], depth_attachment=hdr_depth)
+    resolved_texture = ctx.texture((width, height), 4, dtype="f2")
+    resolved_texture.repeat_x = resolved_texture.repeat_y = False
+    resolved_fbo = ctx.framebuffer(color_attachments=[resolved_texture])
+    render_targets.extend([hdr_fbo, hdr_color, hdr_depth, resolved_fbo, resolved_texture])
+
+
+def tonemap(width, height, bloom_texture, bloom_strength):
+    ctx.screen.use()
+    ctx.viewport = (0, 0, width, height)
+    ctx.disable(moderngl.DEPTH_TEST | moderngl.BLEND)
+    resolved_texture.use(0)
+    bloom_texture.use(2)
+    tonemap_program["exposure"].value = exposure
+    tonemap_program["bloom_strength"].value = bloom_strength
+    tonemap_vao.render(mode=moderngl.TRIANGLES, vertices=3)
+    ctx.enable(moderngl.DEPTH_TEST | moderngl.BLEND)
+
 
 # ============================================================
 # TRAJECTORY RENDERING
@@ -2608,9 +2667,16 @@ def draw_scene(projection, view, far_plane, width, height, current_time):
     body_program["star_lights"].write(star_light_data.tobytes())
     body_program["camera_position"].value = tuple(float(v) for v in camera_position)
     body_program["time"].value = float(current_time)
+    background_exposure = REFERENCE_EXPOSURE
+    point_program["exposure"].value = background_exposure
+    nebula_program["exposure"].value = background_exposure
+    line_program["exposure"].value = exposure
 
-    ctx.viewport = (0, 0, width, height)
-    ctx.clear(0.005, 0.007, 0.02, 1.0)
+    ctx.screen.use()
+    ctx.clear(0.0, 0.0, 0.0, 1.0)
+    ensure_render_targets(width, height)
+    hdr_fbo.use()
+    hdr_fbo.clear(0.0, 0.0, 0.0, 1.0)
     draw_background(projection, view, width, height, far_plane)
 
     count = visible_body_count()
@@ -2628,6 +2694,8 @@ def draw_scene(projection, view, far_plane, width, height, current_time):
         finally:
             ctx.depth_mask = True
 
+    ctx.copy_framebuffer(resolved_fbo, hdr_fbo)
+    tonemap(width, height, resolved_texture, 0.0)
     draw_system_labels(projection, view, width, height)
 
 
@@ -2660,7 +2728,10 @@ def release_gl_resources():
     for buffer, vao in background_chunks.values():
         vao.release()
         buffer.release()
+    release_render_targets()
     for gl_object in (
+        tonemap_vao,
+        tonemap_program,
         label_vao,
         nebula_vao,
         body_vao,

@@ -5,6 +5,7 @@ uniform vec2 resolution;
 uniform mat4 inverse_projection;
 uniform mat4 inverse_view;
 uniform vec3 camera_position;
+uniform float exposure;
 uniform vec4 nebula_centers[NUM_NEBULAE];
 uniform vec4 nebula_colors[NUM_NEBULAE];
 out vec4 frag_color;
@@ -98,5 +99,5 @@ void main() {
         color += nebula_colors[i].rgb * density;
     }
 
-    frag_color = vec4(color, 1.0);
+    frag_color = vec4(scene_radiance(color, exposure), 1.0);
 }
