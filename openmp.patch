@@ -1,0 +1,119 @@
+--- a/physics.hpp	2026-12-09 23:43:25.720954709 +0000
++++ b/physics.hpp	2026-12-09 23:43:25.773068147 +0000
+@@ -23,6 +23,10 @@
+ constexpr double SOLAR_MASS_KG = 1.98847e30;
+ constexpr double AU_METERS = 1.495978707e11;
+ 
++// The O(N^2) loops below run in parallel (OpenMP) only when there are at least
++// this many bodies; with fewer, thread fork/join costs more than it saves.
++constexpr size_t OMP_MIN_BODIES = 32;
++
+ // ---------- small vector types (stand-ins for the numpy arrays) ----------
+ 
+ struct Vec3 {
+@@ -89,6 +93,9 @@
+     // Point-mass gravity, and a uniform sphere's linear force inside its radius.
+     const size_t n = pos.size();
+     Vec3s out(n);
++    // Each iteration writes only out[i] and sums over j in a fixed order, so the
++    // result is bit-identical to the serial loop regardless of thread count.
++    #pragma omp parallel for schedule(static) if (n >= OMP_MIN_BODIES)
+     for (size_t i = 0; i < n; ++i) {
+         Vec3 sum;
+         for (size_t j = 0; j < n; ++j) {
+@@ -274,6 +281,7 @@
+ 
+     // Cheap rejection: the gap can shrink by at most both bodies' step lengths.
+     double min_gap = std::numeric_limits<double>::infinity();
++    #pragma omp parallel for schedule(static) reduction(min : min_gap) if (n >= OMP_MIN_BODIES)
+     for (size_t i = 0; i < n; ++i)
+         for (size_t j = 0; j < n; ++j) {
+             if (i == j) continue;
+--- a/three_body_3d.cpp	2026-12-09 23:43:25.722102105 +0000
++++ b/three_body_3d.cpp	2026-12-09 23:43:35.072879647 +0000
+@@ -1646,6 +1646,7 @@
+     if (points.size() < 3) return points;
+     size_t n = points.size();
+     Vec3s out;
++    out.reserve((n - 1) * static_cast<size_t>(samples_per_segment) + 1);
+     for (size_t k = 0; k + 1 < n; ++k) {
+         Vec3 p0 = k == 0 ? points[0] : points[k - 1];
+         Vec3 p1 = points[k], p2 = points[k + 1];
+@@ -1690,12 +1691,24 @@
+ }
+ 
+ // Rebuild trail vertex buffers from the light-delayed part of the history.
++// Phase 1 builds each body's vertices (pure CPU work on read-only data), so it
++// runs in parallel. Phase 2 uploads them; OpenGL calls must stay on this thread.
+ static void update_trails(const Vec3s& displayed_positions, const Doubles& displayed_radii) {
+     Doubles delayed = light_delayed_times();
+-    auto first = history_times.begin(), last = history_times.begin() + history_length;
++    const auto first = history_times.begin();
++    const auto last = history_times.begin() + history_length;
++    const int count = visible_body_count();
++
++    // Reused between refreshes so the per-body buffers keep their capacity.
++    static std::vector<std::vector<float>> staged;
++    staged.resize(NUM_BODIES);
++
++    // Phase 1 (parallel). Trail lengths differ per body, so schedule dynamically.
++    #pragma omp parallel for schedule(dynamic)
++    for (int i = 0; i < count; ++i) {
++        std::vector<float>& data = staged[i];
++        data.clear();
+ 
+-    for (int i = 0; i < visible_body_count(); ++i) {
+-        trail_vertex_counts[i] = 0;
+         int cut = static_cast<int>(std::upper_bound(first, last, delayed[i]) - first);
+         if (history_length < 2 || cut < 1) continue;
+ 
+@@ -1707,13 +1720,23 @@
+         points = trim_trail_at_body(points, displayed_positions[i], displayed_radii[i]);
+         if (points.size() < 2) continue;
+ 
+-        std::vector<float> data;
+-        data.reserve(points.size() * 6);
+-        for (const auto& p : points) {
+-            data.insert(data.end(), {static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z),
+-                                     body_color_array[i * 3], body_color_array[i * 3 + 1],
+-                                     body_color_array[i * 3 + 2]});
++        data.resize(points.size() * 6);
++        for (size_t k = 0; k < points.size(); ++k) {
++            float* v = &data[k * 6];
++            v[0] = static_cast<float>(points[k].x);
++            v[1] = static_cast<float>(points[k].y);
++            v[2] = static_cast<float>(points[k].z);
++            v[3] = body_color_array[i * 3];
++            v[4] = body_color_array[i * 3 + 1];
++            v[5] = body_color_array[i * 3 + 2];
+         }
++    }
++
++    // Phase 2 (serial): upload to the GPU.
++    for (int i = 0; i < count; ++i) {
++        trail_vertex_counts[i] = 0;
++        const std::vector<float>& data = staged[i];
++        if (data.empty()) continue;
+ 
+         if (trail_buffers[i] == 0) {
+             glGenBuffers(1, &trail_buffers[i]);
+@@ -1725,7 +1748,7 @@
+ 
+         glBindBuffer(GL_ARRAY_BUFFER, trail_buffers[i]);
+         glBufferSubData(GL_ARRAY_BUFFER, 0, data.size() * sizeof(float), data.data());
+-        trail_vertex_counts[i] = static_cast<int>(points.size());
++        trail_vertex_counts[i] = static_cast<int>(data.size() / 6);
+     }
+ }
+ 
+--- a/build.sh	2026-12-09 23:43:25.723470305 +0000
++++ b/build.sh	2026-12-09 23:43:25.773417683 +0000
+@@ -2,7 +2,7 @@
+ set -euo pipefail
+ cd "$(dirname "$0")"
+ 
+-g++ -std=c++17 -O2 \
++g++ -std=c++17 -O2 -fopenmp \
+     three_body_3d.cpp \
+     stb_impl.cpp \
+     imgui/imgui.cpp \

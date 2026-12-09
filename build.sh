@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-g++ -std=c++17 -O2 \
+g++ -std=c++17 -O2 -fopenmp \
     three_body_3d.cpp \
     stb_impl.cpp \
     imgui/imgui.cpp \

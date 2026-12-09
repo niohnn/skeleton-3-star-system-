@@ -1646,6 +1646,7 @@ static Vec3s smooth_trail_points(const Vec3s& points, int samples_per_segment = 
     if (points.size() < 3) return points;
     size_t n = points.size();
     Vec3s out;
+    out.reserve((n - 1) * static_cast<size_t>(samples_per_segment) + 1);
     for (size_t k = 0; k + 1 < n; ++k) {
         Vec3 p0 = k == 0 ? points[0] : points[k - 1];
         Vec3 p1 = points[k], p2 = points[k + 1];
@@ -1690,12 +1691,24 @@ static Vec3s trim_trail_at_body(const Vec3s& points, Vec3 center, double body_ra
 }
 
 // Rebuild trail vertex buffers from the light-delayed part of the history.
+// Phase 1 builds each body's vertices (pure CPU work on read-only data), so it
+// runs in parallel. Phase 2 uploads them; OpenGL calls must stay on this thread.
 static void update_trails(const Vec3s& displayed_positions, const Doubles& displayed_radii) {
     Doubles delayed = light_delayed_times();
-    auto first = history_times.begin(), last = history_times.begin() + history_length;
+    const auto first = history_times.begin();
+    const auto last = history_times.begin() + history_length;
+    const int count = visible_body_count();
 
-    for (int i = 0; i < visible_body_count(); ++i) {
-        trail_vertex_counts[i] = 0;
+    // Reused between refreshes so the per-body buffers keep their capacity.
+    static std::vector<std::vector<float>> staged;
+    staged.resize(NUM_BODIES);
+
+    // Phase 1 (parallel). Trail lengths differ per body, so schedule dynamically.
+    #pragma omp parallel for schedule(dynamic)
+    for (int i = 0; i < count; ++i) {
+        std::vector<float>& data = staged[i];
+        data.clear();
+
         int cut = static_cast<int>(std::upper_bound(first, last, delayed[i]) - first);
         if (history_length < 2 || cut < 1) continue;
 
@@ -1707,13 +1720,23 @@ static void update_trails(const Vec3s& displayed_positions, const Doubles& displ
         points = trim_trail_at_body(points, displayed_positions[i], displayed_radii[i]);
         if (points.size() < 2) continue;
 
-        std::vector<float> data;
-        data.reserve(points.size() * 6);
-        for (const auto& p : points) {
-            data.insert(data.end(), {static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z),
-                                     body_color_array[i * 3], body_color_array[i * 3 + 1],
-                                     body_color_array[i * 3 + 2]});
+        data.resize(points.size() * 6);
+        for (size_t k = 0; k < points.size(); ++k) {
+            float* v = &data[k * 6];
+            v[0] = static_cast<float>(points[k].x);
+            v[1] = static_cast<float>(points[k].y);
+            v[2] = static_cast<float>(points[k].z);
+            v[3] = body_color_array[i * 3];
+            v[4] = body_color_array[i * 3 + 1];
+            v[5] = body_color_array[i * 3 + 2];
         }
+    }
+
+    // Phase 2 (serial): upload to the GPU.
+    for (int i = 0; i < count; ++i) {
+        trail_vertex_counts[i] = 0;
+        const std::vector<float>& data = staged[i];
+        if (data.empty()) continue;
 
         if (trail_buffers[i] == 0) {
             glGenBuffers(1, &trail_buffers[i]);
@@ -1725,7 +1748,7 @@ static void update_trails(const Vec3s& displayed_positions, const Doubles& displ
 
         glBindBuffer(GL_ARRAY_BUFFER, trail_buffers[i]);
         glBufferSubData(GL_ARRAY_BUFFER, 0, data.size() * sizeof(float), data.data());
-        trail_vertex_counts[i] = static_cast<int>(points.size());
+        trail_vertex_counts[i] = static_cast<int>(data.size() / 6);
     }
 }
 

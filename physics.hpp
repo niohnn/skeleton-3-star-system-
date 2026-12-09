@@ -23,6 +23,10 @@ constexpr double DAYS_PER_YEAR = 365.25;
 constexpr double SOLAR_MASS_KG = 1.98847e30;
 constexpr double AU_METERS = 1.495978707e11;
 
+// The O(N^2) loops below run in parallel (OpenMP) only when there are at least
+// this many bodies; with fewer, thread fork/join costs more than it saves.
+constexpr size_t OMP_MIN_BODIES = 32;
+
 // ---------- small vector types (stand-ins for the numpy arrays) ----------
 
 struct Vec3 {
@@ -89,6 +93,9 @@ inline Vec3s acceleration(const Vec3s& pos, const Doubles& masses, const Doubles
     // Point-mass gravity, and a uniform sphere's linear force inside its radius.
     const size_t n = pos.size();
     Vec3s out(n);
+    // Each iteration writes only out[i] and sums over j in a fixed order, so the
+    // result is bit-identical to the serial loop regardless of thread count.
+    #pragma omp parallel for schedule(static) if (n >= OMP_MIN_BODIES)
     for (size_t i = 0; i < n; ++i) {
         Vec3 sum;
         for (size_t j = 0; j < n; ++j) {
@@ -274,6 +281,7 @@ inline std::optional<std::pair<int, int>> detect_collision(const Vec3s& pos, con
 
     // Cheap rejection: the gap can shrink by at most both bodies' step lengths.
     double min_gap = std::numeric_limits<double>::infinity();
+    #pragma omp parallel for schedule(static) reduction(min : min_gap) if (n >= OMP_MIN_BODIES)
     for (size_t i = 0; i < n; ++i)
         for (size_t j = 0; j < n; ++j) {
             if (i == j) continue;
