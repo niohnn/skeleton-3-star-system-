@@ -1,55 +1,107 @@
 #version 330
+// MAX_STAR_LIGHTS is defined by load_shader(); body_noise is included.
 
-in vec3 vertex_color;
 in vec3 world_position;
 in vec3 world_normal;
 in vec3 surface_coordinates;
-flat in float star_seed;
+flat in float body_seed;
+flat in vec3 body_rotation_axis;
+flat in float star_radius;
+flat in int body_index;
 
+uniform vec4 star_lights[MAX_STAR_LIGHTS];         // centre xyz, luminosity (L_sun)
+uniform vec4 star_light_colors[MAX_STAR_LIGHTS];   // unit luminance colour
 uniform vec3 camera_position;
 uniform float time;
 
 out vec4 frag_color;
 
-float star_hash(vec3 p) {
-    vec3 q = fract(p * 0.1031);
-    q += dot(q, q.yxz + 33.33);
-    return fract((q.x + q.y) * q.z);
-}
+const float PI = 3.14159265;
+const vec3 LIMB_DARKENING = vec3(0.5, 0.62, 0.78);  // linear law per channel, I = 1 - u (1 - mu)
+const float GRANULE_SCALE = 48.0;
+const float GRANULE_TURNOVER = 0.08;   // granule generations per second
+const float DIFFERENTIAL_ROTATION = 0.03;  // radians per second the poles lag the equator
 
-float star_noise(vec3 p) {
+// Distances to the nearest and second-nearest feature point of a jittered grid (Worley),
+// and a random value per nearest cell.
+vec3 worley3(vec3 p) {
     vec3 cell = floor(p);
     vec3 f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
-
-    float x00 = mix(star_hash(cell), star_hash(cell + vec3(1.0, 0.0, 0.0)), f.x);
-    float x10 = mix(star_hash(cell + vec3(0.0, 1.0, 0.0)), star_hash(cell + vec3(1.0, 1.0, 0.0)), f.x);
-    float x01 = mix(star_hash(cell + vec3(0.0, 0.0, 1.0)), star_hash(cell + vec3(1.0, 0.0, 1.0)), f.x);
-    float x11 = mix(star_hash(cell + vec3(0.0, 1.0, 1.0)), star_hash(cell + vec3(1.0, 1.0, 1.0)), f.x);
-    return mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z);
+    vec2 nearest = vec2(8.0);
+    float id = 0.0;
+    for (int x = -1; x <= 1; x++) {
+        for (int y = -1; y <= 1; y++) {
+            for (int z = -1; z <= 1; z++) {
+                vec3 o = vec3(x, y, z);
+                vec3 jitter = vec3(hash3(cell + o), hash3(cell + o + 17.3), hash3(cell + o + 41.7));
+                float d = length(o + jitter - f);
+                if (d < nearest.x) {
+                    nearest = vec2(d, nearest.x);
+                    id = hash3(cell + o + 91.1);
+                } else if (d < nearest.y) {
+                    nearest.y = d;
+                }
+            }
+        }
+    }
+    return vec3(nearest, id);
 }
 
+// Convection cells: hot rising granules, each a little different, with cool sinking lanes.
+float granules(vec3 p) {
+    vec3 d = worley3(p);
+    float lane = 1.0 - smoothstep(0.02, 0.3, d.y - d.x);
+    float cell = (0.94 + 0.12 * d.z) * (1.06 - 0.12 * d.x * d.x);
+    return mix(cell, 0.82, lane);
+}
+
+// Granules live for minutes: blend two generations so the surface slowly boils.
+float granulation(vec3 s) {
+    float phase = time * GRANULE_TURNOVER;
+    float generation = floor(phase);
+    vec3 a = vec3(13.1, 7.7, 3.3) * generation;
+    vec3 b = a + vec3(13.1, 7.7, 3.3);
+    vec3 p = s * GRANULE_SCALE + 0.35 * vec3(value_noise3(s * 9.0), value_noise3(s * 9.0 + 5.2),
+                                             value_noise3(s * 9.0 + 9.7));
+    float fine = mix(granules(p + a), granules(p + b),
+                     smoothstep(0.0, 1.0, fract(phase)));
+    float cells_per_pixel = length(fwidth(s)) * GRANULE_SCALE;
+    fine = mix(fine, 0.95, smoothstep(0.2, 0.6, cells_per_pixel));
+    float coarse = 0.9 + 0.2 * fbm3(s * 5.0 + vec3(body_seed));  // supergranulation
+    return fine * coarse;
+}
+
+// Star surface: luminosity spread over the shown disk, with granulation, sunspots in two
+// activity belts, faculae near the limb and limb darkening that is stronger in blue light.
+vec3 star_radiance(vec3 s, vec3 axis, float mu) {
+    float lat = dot(s, axis);
+    s = rotate_around_axis(s, axis, -DIFFERENTIAL_ROTATION * time * lat * lat);
+
+    float activity = 0.66 + 0.12 * fract(body_seed * 3.17);
+    float belt = smoothstep(0.1, 0.2, abs(lat)) * (1.0 - smoothstep(0.42, 0.58, abs(lat)));
+    float field = value_noise3(s * 5.0 + vec3(body_seed)) * 0.65
+                + value_noise3(s * 11.0 - vec3(body_seed)) * 0.35;
+    float penumbra = smoothstep(activity, activity + 0.05, field) * belt;
+    float umbra = smoothstep(activity + 0.07, activity + 0.1, field) * belt;
+    float filaments = 0.85 + 0.3 * value_noise3(s * 90.0);
+    float spots = 1.0 - penumbra * 0.45 * filaments - umbra * 0.4;
+    float faculae = smoothstep(activity - 0.12, activity - 0.02, field) * belt * (1.0 - penumbra);
+    faculae *= 0.8 * pow(1.0 - mu, 1.5);
+
+    float cells = mix(granulation(s), 1.0, umbra);
+    vec3 temperature_tint = 1.0 + (cells - 1.0) * vec3(-0.25, 0.0, 0.3);
+
+    vec3 limb = (1.0 - LIMB_DARKENING * (1.0 - mu)) / (1.0 - LIMB_DARKENING / 3.0);
+    float radius = star_radius;
+    float surface = star_lights[body_index].w / (PI * radius * radius);
+    vec3 color = star_light_colors[body_index].rgb * temperature_tint;
+    return color * surface * limb * cells * spots * (1.0 + faculae);
+}
+
+// Alpha -1 marks star pixels for the exposure meter.
 void main() {
     vec3 n = normalize(world_normal);
-    vec3 s = normalize(surface_coordinates);
     vec3 view_dir = normalize(camera_position - world_position);
-    float seed = star_seed * 13.7;
-    float phase = time * 0.12 + seed;
-
-    vec3 flow_a = s * 12.0 + vec3(phase, -phase * 0.7, phase * 0.45);
-    vec3 flow_b = s.yzx * 19.0 + vec3(8.3, 2.1, 5.7) - vec3(phase * 0.8, phase * 0.55, -phase * 0.65);
-    float field_a = star_noise(flow_a);
-    float field_b = star_noise(flow_b);
-    float threads_a = 1.0 - smoothstep(0.0, 0.13, abs(field_a - 0.5));
-    float threads_b = 1.0 - smoothstep(0.0, 0.13, abs(field_b - 0.5));
-    float mesh = clamp(threads_a * 0.65 + threads_b * 0.55, 0.0, 1.0);
-    float convection = mix(field_a, field_b, 0.4);
-    float hot_spots = smoothstep(0.7, 0.9, convection);
-
-    float limb = mix(0.64, 1.0, sqrt(max(dot(n, view_dir), 0.0)));
-    vec3 plasma_color = mix(vertex_color * 0.7, vec3(1.0), clamp(0.08 + convection * 0.25
-                                                                + mesh * 0.55 + hot_spots * 0.22, 0.0, 1.0));
-    float brightness = 0.55 + convection * 0.45 + mesh * 0.55 + hot_spots * 0.7;
-
-    frag_color = vec4(plasma_color * brightness * limb, 1.0);
+    float mu = max(dot(n, view_dir), 0.0);
+    frag_color = vec4(star_radiance(normalize(surface_coordinates), body_rotation_axis, mu), -1.0);
 }

@@ -14,6 +14,7 @@ in float in_roughness;
 
 uniform mat4 view;
 uniform mat4 projection;
+uniform int first_body;  // body index of instance 0
 
 out vec3 vertex_color;
 out vec3 world_position;
@@ -74,7 +75,7 @@ void main() {
     body_seed = in_seed;
     body_angle = in_rotation_angle;
     body_rotation_axis = axis;
-    body_index = gl_InstanceID;
+    body_index = first_body + gl_InstanceID;
 
     gl_Position = projection * view * vec4(world_position, 1.0);
 }

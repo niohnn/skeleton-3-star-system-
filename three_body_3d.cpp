@@ -147,6 +147,17 @@ static const double FOV_DEGREES = 60.0;
 static const Vec3 WORLD_UP{0.0, 1.0, 0.0};
 static const int MAX_STAR_LIGHTS = 32;
 static const int NUM_NEBULAE = 32;
+static const int HDR_SAMPLES = 4;
+static const double REFERENCE_EXPOSURE = 1.8;  // a sunlit Lambert surface at 1 AU lands near middle grey
+static const float EXPOSURE_RANGE[2] = {1.0f / 1024.0f, 4.0f};  // metered limits, relative to the reference
+static const double EXPOSURE_ADAPT_SECONDS = 0.5;
+static const int BLOOM_LEVELS = 6;
+static const float BLOOM_STRENGTH = 0.04f;
+static const int METER_SIZE = 256;
+static const double ROCKY_SHELL = 1.03;  // atmosphere top, in planet radii; camera_clearance keeps the camera outside
+static const double GAS_SHELL = 1.04;
+static const double SUBJECT_LUMINANCE = 0.005;  // metering ignores planet pixels darker than this (night side)
+static const double METER_CENTRE_SIGMA = 0.15;  // centre weighting of the meter, in frame widths
 
 // Simulation controls
 static bool paused = false;
@@ -155,6 +166,13 @@ static double star_scale = 1.0;
 static double planet_scale = 1.0;
 static bool show_planets = true;
 static bool show_trails = true;
+static bool show_shadows = true;
+static bool show_star_colour = true;
+static bool show_planetshine = true;
+static bool show_atmospheres = true;
+static bool show_bloom = true;
+static bool auto_exposure = true;
+static float exposure_ev = 0.0f;
 
 // Interface palette (RGBA 0-1): the plate archive. Smoked plate glass, its green
 // cut edge, emulsion-white text, manila sleeve tags and red marking ink.
@@ -204,39 +222,54 @@ static std::string read_text(const fs::path& path) {
     return ss.str();
 }
 
-// Read shaders/<name>; #defines and an included snippet go right after #version.
+// Read shaders/<name>; #defines and included snippets go right after #version.
 static std::string load_shader(const std::string& name,
                                const std::vector<std::pair<std::string, std::string>>& defines = {},
-                               const std::string& include = "") {
+                               const std::vector<std::string>& includes = {}) {
     std::string text = read_text(SHADER_DIR / name);
     size_t newline = text.find('\n');
     std::string version = text.substr(0, newline);
     std::string body = newline == std::string::npos ? "" : text.substr(newline + 1);
     std::string header;
     for (const auto& [key, value] : defines) header += "#define " + key + " " + value + "\n";
-    if (!include.empty()) header += read_text(SHADER_DIR / include);
+    for (const auto& include : includes) header += read_text(SHADER_DIR / include);
     return version + "\n" + header + body;
 }
 
 static std::string LABEL_VERTEX_SHADER, LABEL_FRAGMENT_SHADER, POINT_VERTEX_SHADER,
     POINT_FRAGMENT_SHADER, LINE_VERTEX_SHADER, LINE_FRAGMENT_SHADER, BODY_VERTEX_SHADER,
-    BODY_FRAGMENT_SHADER, STAR_VERTEX_SHADER, STAR_FRAGMENT_SHADER, NEBULA_VERTEX_SHADER,
-    NEBULA_FRAGMENT_SHADER;
+    BODY_FRAGMENT_SHADER, STAR_VERTEX_SHADER, STAR_FRAGMENT_SHADER, FULLSCREEN_VERTEX_SHADER,
+    NEBULA_FRAGMENT_SHADER, ATMOSPHERE_VERTEX_SHADER, ATMOSPHERE_FRAGMENT_SHADER, TONEMAP_FRAGMENT_SHADER,
+    BLOOM_DOWN_FRAGMENT_SHADER, BLOOM_UP_FRAGMENT_SHADER, METER_FRAGMENT_SHADER, EXPOSURE_FRAGMENT_SHADER;
+
+static std::string shader_number(double value) { return fmt("%.9g", value); }
 
 static void load_all_shaders() {
+    const std::pair<std::string, std::string> max_lights = {"MAX_STAR_LIGHTS", std::to_string(MAX_STAR_LIGHTS)};
+    const std::pair<std::string, std::string> rocky = {"ROCKY_SHELL", shader_number(ROCKY_SHELL)};
+    const std::pair<std::string, std::string> gas = {"GAS_SHELL", shader_number(GAS_SHELL)};
     LABEL_VERTEX_SHADER = load_shader("label.vert");
     LABEL_FRAGMENT_SHADER = load_shader("label.frag");
     POINT_VERTEX_SHADER = load_shader("point.vert");
-    POINT_FRAGMENT_SHADER = load_shader("point.frag");
+    POINT_FRAGMENT_SHADER = load_shader("point.frag", {}, {"display.glsl"});
     LINE_VERTEX_SHADER = load_shader("line.vert");
-    LINE_FRAGMENT_SHADER = load_shader("line.frag");
-    BODY_VERTEX_SHADER = load_shader("body.vert", {}, "body_noise.glsl");
+    LINE_FRAGMENT_SHADER = load_shader("line.frag", {}, {"display.glsl"});
+    BODY_VERTEX_SHADER = load_shader("body.vert", {}, {"body_noise.glsl"});
     BODY_FRAGMENT_SHADER =
-        load_shader("body.frag", {{"MAX_STAR_LIGHTS", std::to_string(MAX_STAR_LIGHTS)}}, "body_noise.glsl");
+        load_shader("body.frag", {max_lights}, {"body_noise.glsl", "display.glsl", "lighting.glsl"});
     STAR_VERTEX_SHADER = load_shader("star.vert");
-    STAR_FRAGMENT_SHADER = load_shader("star.frag");
-    NEBULA_VERTEX_SHADER = load_shader("fullscreen.vert");
-    NEBULA_FRAGMENT_SHADER = load_shader("nebula.frag", {{"NUM_NEBULAE", std::to_string(NUM_NEBULAE)}});
+    STAR_FRAGMENT_SHADER = load_shader("star.frag", {max_lights}, {"body_noise.glsl"});
+    FULLSCREEN_VERTEX_SHADER = load_shader("fullscreen.vert");
+    NEBULA_FRAGMENT_SHADER =
+        load_shader("nebula.frag", {{"NUM_NEBULAE", std::to_string(NUM_NEBULAE)}}, {"display.glsl"});
+    ATMOSPHERE_VERTEX_SHADER = load_shader("atmosphere.vert", {rocky, gas});
+    ATMOSPHERE_FRAGMENT_SHADER = load_shader("atmosphere.frag", {max_lights, rocky, gas}, {"lighting.glsl"});
+    TONEMAP_FRAGMENT_SHADER = load_shader("tonemap.frag", {{"BLOOM_LEVELS", std::to_string(BLOOM_LEVELS)}});
+    BLOOM_DOWN_FRAGMENT_SHADER = load_shader("bloom_down.frag");
+    BLOOM_UP_FRAGMENT_SHADER = load_shader("bloom_up.frag");
+    METER_FRAGMENT_SHADER = load_shader("meter.frag", {{"SUBJECT_LUMINANCE", shader_number(SUBJECT_LUMINANCE)},
+                                                       {"CENTRE_SIGMA", shader_number(METER_CENTRE_SIGMA)}});
+    EXPOSURE_FRAGMENT_SHADER = load_shader("exposure.frag");
 }
 
 // ============================================================
@@ -1325,6 +1358,10 @@ static void set_vec4_array(GLuint prog, const char* name, const float* data, int
     glUseProgram(prog);
     glUniform4fv(uloc(prog, name), count, data);
 }
+static void set_float_array(GLuint prog, const char* name, const float* data, int count) {
+    glUseProgram(prog);
+    glUniform1fv(uloc(prog, name), count, data);
+}
 
 // Float attribute layout for one interleaved buffer.
 struct Attrib {
@@ -1360,7 +1397,12 @@ static const char* WINDOW_TITLE = "N-body Star Systems";
 static GLuint point_program, body_program, star_program, line_program, nebula_program, label_program;
 static GLuint nebula_vao, label_vao, star_vao;
 static std::vector<float> body_color_array;  // NUM_BODIES x 3
-static std::vector<float> star_light_data, star_light_color_data;
+static std::vector<float> star_light_data, star_light_color_data, star_radius_data;
+static std::vector<std::array<float, 3>> linear_body_colors;
+static Doubles body_albedos;  // mean linear reflectance of each planet's palette colour; stars 0
+static const int LIGHT_TABLE_UNIT = 1;
+static const int EXPOSURE_TEXTURE_UNIT = 3;
+static GLuint light_table_texture;
 
 // ============================================================
 // SYSTEM LABELS (rasterised textures drawn as screen-space quads)
@@ -1639,6 +1681,293 @@ static void create_sphere_mesh(std::vector<float>& vertices, std::vector<uint32_
 static const int BODY_INSTANCE_FLOATS = 16;
 static std::vector<uint32_t> sphere_indices;
 static GLuint sphere_buffer, sphere_index_buffer, body_buffer, body_vao;
+
+// ============================================================
+// LIGHTING AND POST-PROCESSING
+// The scene renders into a multisampled float buffer in linear radiance; the
+// tonemap pass turns it into display colour. Labels and the UI draw afterwards.
+// ============================================================
+
+struct Target {
+    GLuint texture = 0, framebuffer = 0;
+    int width = 0, height = 0;
+};
+
+static GLuint fullscreen_vao;
+static GLuint tonemap_program, bloom_down_program, bloom_up_program, meter_program, exposure_program;
+static Target meter_target;
+// The exposure lives in a 1x1 texture that the GPU updates each frame (ping-pong),
+// so the CPU never waits for the metered value. Tonemap and trails read it.
+static std::array<Target, 2> exposure_targets;
+static std::pair<int, int> render_size{0, 0};
+static GLuint hdr_fbo = 0, hdr_color = 0, hdr_depth = 0;
+static Target resolved;
+static std::vector<Target> bloom_levels;  // half resolution first
+
+static GLuint fullscreen_program(const std::string& fragment_shader,
+                                 const std::vector<std::pair<const char*, int>>& samplers) {
+    GLuint program = make_program(FULLSCREEN_VERTEX_SHADER, fragment_shader);
+    for (const auto& [name, unit] : samplers) set_int(program, name, unit);
+    return program;
+}
+
+static GLuint make_texture(int width, int height, GLenum internal_format, GLenum format, GLenum min_filter,
+                           const float* data = nullptr) {
+    GLuint texture;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, internal_format, width, height, 0, format, GL_FLOAT, data);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, min_filter == GL_NEAREST ? GL_NEAREST : GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return texture;
+}
+
+static Target texture_target(GLuint texture, int width, int height) {
+    Target t{texture, 0, width, height};
+    glGenFramebuffers(1, &t.framebuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, t.framebuffer);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.texture, 0);
+    return t;
+}
+
+static Target float_target(int width, int height) {
+    return texture_target(make_texture(width, height, GL_RGBA16F, GL_RGBA, GL_LINEAR), width, height);
+}
+
+static void release_target(Target& t) {
+    if (t.framebuffer) glDeleteFramebuffers(1, &t.framebuffer);
+    if (t.texture) glDeleteTextures(1, &t.texture);
+    t = Target{};
+}
+
+static void release_render_targets() {
+    if (hdr_fbo) glDeleteFramebuffers(1, &hdr_fbo);
+    if (hdr_color) glDeleteRenderbuffers(1, &hdr_color);
+    if (hdr_depth) glDeleteRenderbuffers(1, &hdr_depth);
+    hdr_fbo = hdr_color = hdr_depth = 0;
+    release_target(resolved);
+    for (auto& level : bloom_levels) release_target(level);
+    bloom_levels.clear();
+    render_size = {0, 0};
+}
+
+// (Re)create the HDR and bloom targets when the scene size changes.
+static void ensure_render_targets(int width, int height) {
+    if (render_size == std::make_pair(width, height)) return;
+    release_render_targets();
+    render_size = {width, height};
+    GLint max_samples = 1;
+    glGetIntegerv(GL_MAX_SAMPLES, &max_samples);
+    int samples = std::min(HDR_SAMPLES, static_cast<int>(max_samples));
+    glGenRenderbuffers(1, &hdr_color);
+    glBindRenderbuffer(GL_RENDERBUFFER, hdr_color);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_RGBA16F, width, height);
+    glGenRenderbuffers(1, &hdr_depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, hdr_depth);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_DEPTH_COMPONENT24, width, height);
+    glGenFramebuffers(1, &hdr_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, hdr_fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, hdr_color);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, hdr_depth);
+    resolved = float_target(width, height);
+    for (int level = 1; level <= BLOOM_LEVELS; ++level)
+        bloom_levels.push_back(float_target(std::max(width >> level, 1), std::max(height >> level, 1)));
+}
+
+static void bind_texture(int unit, GLuint texture) {
+    glActiveTexture(GL_TEXTURE0 + unit);
+    glBindTexture(GL_TEXTURE_2D, texture);
+}
+
+static void run_fullscreen(GLuint program, const Target& target) {
+    glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
+    glViewport(0, 0, target.width, target.height);
+    glUseProgram(program);
+    glBindVertexArray(fullscreen_vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+static void init_post_processing() {
+    glGenVertexArrays(1, &fullscreen_vao);
+    tonemap_program = fullscreen_program(TONEMAP_FRAGMENT_SHADER, {{"hdr", 0}, {"bloom", 2}, {"exposure", 3}});
+    bloom_down_program = fullscreen_program(BLOOM_DOWN_FRAGMENT_SHADER, {{"source", 0}});
+    bloom_up_program = fullscreen_program(BLOOM_UP_FRAGMENT_SHADER, {{"source", 0}});
+    meter_program = fullscreen_program(METER_FRAGMENT_SHADER, {{"hdr", 0}});
+    exposure_program = fullscreen_program(EXPOSURE_FRAGMENT_SHADER, {{"meter", 0}, {"previous", 1}});
+
+    meter_target = texture_target(
+        make_texture(METER_SIZE, METER_SIZE, GL_RGBA16F, GL_RGBA, GL_LINEAR_MIPMAP_LINEAR), METER_SIZE, METER_SIZE);
+    glBindTexture(GL_TEXTURE_2D, meter_target.texture);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    set_float(exposure_program, "meter_level", static_cast<float>(std::log2(METER_SIZE)));
+    set_float(exposure_program, "reference", static_cast<float>(REFERENCE_EXPOSURE));
+    set_vec2(exposure_program, "metered_range", EXPOSURE_RANGE[0], EXPOSURE_RANGE[1]);
+    double centre_weight = 0.0;
+    for (int i = 0; i < METER_SIZE; ++i) {
+        double offset = (i + 0.5) / METER_SIZE - 0.5;
+        centre_weight += std::exp(-offset * offset / (2.0 * METER_CENTRE_SIGMA * METER_CENTRE_SIGMA));
+    }
+    centre_weight /= METER_SIZE;
+    set_float(exposure_program, "centre_weight", static_cast<float>(centre_weight * centre_weight));
+
+    const float reference = static_cast<float>(REFERENCE_EXPOSURE);
+    for (auto& target : exposure_targets)
+        target = texture_target(make_texture(1, 1, GL_R32F, GL_RED, GL_NEAREST, &reference), 1, 1);
+}
+
+// Blur the scene through a mip chain and sum it back up; returns the half-size result.
+static GLuint run_bloom() {
+    const Target* source = &resolved;
+    for (const Target& level : bloom_levels) {
+        bind_texture(0, source->texture);
+        set_vec2(bloom_down_program, "texel", 1.0f / source->width, 1.0f / source->height);
+        run_fullscreen(bloom_down_program, level);
+        source = &level;
+    }
+
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+    for (size_t k = bloom_levels.size() - 1; k > 0; --k) {
+        const Target& coarse = bloom_levels[k];
+        bind_texture(0, coarse.texture);
+        set_vec2(bloom_up_program, "texel", 1.0f / coarse.width, 1.0f / coarse.height);
+        run_fullscreen(bloom_up_program, bloom_levels[k - 1]);
+    }
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDisable(GL_BLEND);
+    return bloom_levels[0].texture;
+}
+
+// Ease the exposure toward the key over the scene's metered mean luminance.
+static void meter_exposure(double delta_time) {
+    if (auto_exposure) {
+        bind_texture(0, resolved.texture);
+        run_fullscreen(meter_program, meter_target);
+        glBindTexture(GL_TEXTURE_2D, meter_target.texture);
+        glGenerateMipmap(GL_TEXTURE_2D);
+    }
+    bind_texture(0, meter_target.texture);
+    bind_texture(1, exposure_targets[0].texture);
+    set_int(exposure_program, "metered", auto_exposure ? 1 : 0);
+    set_float(exposure_program, "compensation", std::exp2(exposure_ev));
+    double blend = auto_exposure ? 1.0 - std::exp(-delta_time / EXPOSURE_ADAPT_SECONDS) : 1.0;
+    set_float(exposure_program, "blend", static_cast<float>(blend));
+    run_fullscreen(exposure_program, exposure_targets[1]);
+    std::swap(exposure_targets[0], exposure_targets[1]);
+}
+
+// Resolve the HDR frame, meter it, add bloom and tonemap it onto the screen.
+static void post_process(int width, int height, double delta_time) {
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, hdr_fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolved.framebuffer);
+    glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    meter_exposure(delta_time);
+    GLuint bloom_texture = show_bloom ? run_bloom() : resolved.texture;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, width, height);
+    bind_texture(0, resolved.texture);
+    bind_texture(2, bloom_texture);
+    bind_texture(EXPOSURE_TEXTURE_UNIT, exposure_targets[0].texture);
+    set_float(tonemap_program, "bloom_strength", show_bloom ? BLOOM_STRENGTH : 0.0f);
+    glBindVertexArray(fullscreen_vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glActiveTexture(GL_TEXTURE0);
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+}
+
+static void release_post_processing() {
+    release_render_targets();
+    release_target(meter_target);
+    for (auto& target : exposure_targets) release_target(target);
+    glDeleteVertexArrays(1, &fullscreen_vao);
+    for (GLuint p : {tonemap_program, bloom_down_program, bloom_up_program, meter_program, exposure_program})
+        glDeleteProgram(p);
+}
+
+// ============================================================
+// ATMOSPHERES
+// A shell around each planet with air, drawn after the opaque bodies: it adds the
+// scattered light and dims what lies behind by the transmittance.
+// ============================================================
+
+static GLuint atmosphere_program, atmosphere_vao, atmosphere_buffer, shell_buffer, shell_index_buffer;
+static GLsizei shell_index_count = 0;
+static int atmosphere_count = 0;
+
+// Gas giants always; rocky worlds by the same seed rules as their ocean colouring.
+static bool has_atmosphere(double seed, double is_gas) {
+    auto fraction = [](float v) { return v - std::floor(v); };
+    float s = static_cast<float>(seed);
+    bool ocean_world = fraction(s * 3.7f) > 0.65f;
+    return is_gas > 0.5 || ocean_world || fraction(s * 9.1f) > 0.45f;
+}
+
+static void init_atmospheres() {
+    std::vector<float> data;  // per shell: body, is_gas, haze rgb
+    for (int i = NUM_STARS; i < NUM_BODIES; ++i) {
+        if (!has_atmosphere(body_seeds[i], body_is_gas[i])) continue;
+        bool gas = body_is_gas[i] > 0.5;
+        data.insert(data.end(), {static_cast<float>(i), static_cast<float>(body_is_gas[i]),
+                                 gas ? linear_body_colors[i][0] : 1.0f, gas ? linear_body_colors[i][1] : 1.0f,
+                                 gas ? linear_body_colors[i][2] : 1.0f});
+        ++atmosphere_count;
+    }
+
+    atmosphere_program = make_program(ATMOSPHERE_VERTEX_SHADER, ATMOSPHERE_FRAGMENT_SHADER);
+    set_int(atmosphere_program, "light_table", LIGHT_TABLE_UNIT);
+    std::vector<float> shell_vertices;
+    std::vector<uint32_t> shell_indices;
+    create_sphere_mesh(shell_vertices, shell_indices, 48, 96);
+    shell_index_count = static_cast<GLsizei>(shell_indices.size());
+    glGenBuffers(1, &shell_buffer);
+    glBindBuffer(GL_ARRAY_BUFFER, shell_buffer);
+    glBufferData(GL_ARRAY_BUFFER, shell_vertices.size() * sizeof(float), shell_vertices.data(), GL_STATIC_DRAW);
+    glGenBuffers(1, &atmosphere_buffer);
+    glBindBuffer(GL_ARRAY_BUFFER, atmosphere_buffer);
+    glBufferData(GL_ARRAY_BUFFER, std::max<size_t>(data.size(), 1) * sizeof(float), data.data(), GL_STATIC_DRAW);
+    glGenVertexArrays(1, &atmosphere_vao);
+    bind_attribs(atmosphere_vao, atmosphere_program, shell_buffer, {{"in_unit_position", 3}});
+    bind_attribs(atmosphere_vao, atmosphere_program, atmosphere_buffer,
+                 {{"in_body", 1}, {"in_is_gas", 1}, {"in_haze", 3}}, 1);
+    glGenBuffers(1, &shell_index_buffer);
+    glBindVertexArray(atmosphere_vao);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, shell_index_buffer);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, shell_indices.size() * sizeof(uint32_t), shell_indices.data(),
+                 GL_STATIC_DRAW);
+}
+
+static void draw_atmospheres(const Mat4& projection, const Mat4& view) {
+    if (atmosphere_count == 0) return;
+    set_mat4(atmosphere_program, "view", gl_matrix(view));
+    set_mat4(atmosphere_program, "projection", gl_matrix(projection));
+    set_vec3(atmosphere_program, "camera_position", camera_position);
+    set_vec4_array(atmosphere_program, "star_lights", star_light_data.data(), MAX_STAR_LIGHTS);
+    set_vec4_array(atmosphere_program, "star_light_colors", star_light_color_data.data(), MAX_STAR_LIGHTS);
+    set_float_array(atmosphere_program, "star_radii", star_radius_data.data(), MAX_STAR_LIGHTS);
+    set_int(atmosphere_program, "use_shadows", show_shadows ? 1 : 0);
+
+    glEnable(GL_CULL_FACE);
+    glDepthMask(GL_FALSE);
+    glBlendFuncSeparate(GL_ONE, GL_SRC_ALPHA, GL_ZERO, GL_ONE);
+    glBindVertexArray(atmosphere_vao);
+    glDrawElementsInstanced(GL_TRIANGLES, shell_index_count, GL_UNSIGNED_INT, nullptr, atmosphere_count);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_CULL_FACE);
+}
+
+static void release_atmospheres() {
+    glDeleteVertexArrays(1, &atmosphere_vao);
+    for (GLuint b : {atmosphere_buffer, shell_buffer, shell_index_buffer}) glDeleteBuffers(1, &b);
+    glDeleteProgram(atmosphere_program);
+}
 
 // ============================================================
 // TRAJECTORY RENDERING
@@ -2529,6 +2858,24 @@ static void draw_bodies_tab() {
     }
 }
 
+static void draw_lighting_options() {
+    heading("Lighting");
+    if (begin_form("lighting")) {
+        for (const auto& [label, id, value] : {std::tuple{"Shadows", "##shadows", &show_shadows},
+                                               std::tuple{"Atmospheres", "##atmospheres", &show_atmospheres},
+                                               std::tuple{"Planetshine", "##planetshine", &show_planetshine},
+                                               std::tuple{"Star colour", "##star_colour", &show_star_colour},
+                                               std::tuple{"Bloom", "##bloom", &show_bloom},
+                                               std::tuple{"Auto exposure", "##auto_exposure", &auto_exposure}}) {
+            form_row(label);
+            ImGui::Checkbox(id, value);
+        }
+        form_row("Exposure");
+        ImGui::SliderFloat("##exposure", &exposure_ev, -10.0f, 4.0f, "%+.1f EV");
+        ImGui::EndTable();
+    }
+}
+
 static void draw_view_tab() {
     heading("Display");
     note("Visual only; the physics is unchanged.");
@@ -2545,6 +2892,8 @@ static void draw_view_tab() {
         if (ImGui::SliderFloat("##planet_scale", &p, 0.25f, 4.0f, "×%.2f")) planet_scale = p;
         ImGui::EndTable();
     }
+
+    draw_lighting_options();
 
     heading("Camera");
     if (begin_form("camera")) {
@@ -2827,15 +3176,29 @@ static void refresh_trails(const Vec3s& shown_positions, const Doubles& shown_ra
     last_trail_update = now;
 }
 
-static void write_body_instances(const Vec3s& shown_positions, const Doubles& shown_radii) {
-    star_light_data.assign(MAX_STAR_LIGHTS * 4, 0.0f);
+// Star lights (blackbody colour from each star's temperature) and the per-body light table.
+static void write_lights(const Vec3s& shown_positions, const Doubles& shown_radii) {
+    Doubles star_luminosities(NUM_STARS);
+    std::vector<Rgb3> star_colours(NUM_STARS, Rgb3{1.0, 1.0, 1.0});
     for (int i = 0; i < NUM_STARS; ++i) {
-        star_light_data[i * 4 + 0] = static_cast<float>(shown_positions[i].x);
-        star_light_data[i * 4 + 1] = static_cast<float>(shown_positions[i].y);
-        star_light_data[i * 4 + 2] = static_cast<float>(shown_positions[i].z);
-        // Mass-luminosity relation L ~ M^3.5.
-        star_light_data[i * 4 + 3] = static_cast<float>(luminosity(std::max(masses[i], MIN_MASS_SOLAR)));
+        star_luminosities[i] = luminosity(std::max(masses[i], MIN_MASS_SOLAR));
+        if (show_star_colour) star_colours[i] = blackbody_rgb(star_temperature(masses[i], collision_radii[i]));
+        for (int k = 0; k < 3; ++k) {
+            star_light_data[i * 4 + k] = static_cast<float>(shown_positions[i][k]);
+            star_light_color_data[i * 4 + k] = static_cast<float>(star_colours[i][k]);
+        }
+        star_light_data[i * 4 + 3] = static_cast<float>(star_luminosities[i]);
+        star_radius_data[i] = static_cast<float>(collision_radii[i]);
     }
+    std::vector<float> table = build_light_table(shown_positions, shown_radii, star_luminosities,
+                                                 visible_body_count(),
+                                                 show_planetshine ? &body_albedos : nullptr, star_colours);
+    glBindTexture(GL_TEXTURE_2D, light_table_texture);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, LIGHT_TABLE_WIDTH, NUM_BODIES, GL_RGBA, GL_FLOAT, table.data());
+}
+
+static void write_body_instances(const Vec3s& shown_positions, const Doubles& shown_radii) {
+    write_lights(shown_positions, shown_radii);
 
     std::vector<float> body_data;
     body_data.reserve(static_cast<size_t>(NUM_BODIES) * BODY_INSTANCE_FLOATS);
@@ -2870,7 +3233,7 @@ static CameraMatrices camera_matrices(const Vec3s& shown_positions, const Double
     for (int i = 0; i < NUM_BODIES; ++i) {
         double d = norm(shown_positions[i] - camera_position);
         far_extent = std::max(far_extent, d + shown_radii[i]);
-        if (i < count) nearest_surface = std::min(nearest_surface, d - shown_radii[i]);
+        if (i < count) nearest_surface = std::min(nearest_surface, d - shown_radii[i] * GAS_SHELL);
     }
     double far_plane = std::max(200.0, far_extent + 100.0);
     nearest_surface = std::max(nearest_surface, 1e-5);
@@ -2904,28 +3267,53 @@ static void draw_background(const Mat4& projection, const Mat4& view, int width,
     }
 }
 
-static void draw_scene(const Mat4& projection, const Mat4& view, double far_plane, int width, int height,
-                       double current_time) {
+static void set_scene_uniforms(const Mat4& projection, const Mat4& view, double current_time) {
     auto mvp = gl_matrix(mat_mul(projection, view));
     set_mat4(point_program, "mvp", mvp);
     set_mat4(line_program, "mvp", mvp);
     set_mat4(body_program, "view", gl_matrix(view));
     set_mat4(body_program, "projection", gl_matrix(projection));
     set_vec4_array(body_program, "star_lights", star_light_data.data(), MAX_STAR_LIGHTS);
+    set_vec4_array(body_program, "star_light_colors", star_light_color_data.data(), MAX_STAR_LIGHTS);
+    set_float_array(body_program, "star_radii", star_radius_data.data(), MAX_STAR_LIGHTS);
+    set_int(body_program, "use_shadows", show_shadows ? 1 : 0);
+    set_int(body_program, "use_bounce", show_planetshine ? 1 : 0);
     set_vec3(body_program, "camera_position", camera_position);
     set_mat4(star_program, "view", gl_matrix(view));
     set_mat4(star_program, "projection", gl_matrix(projection));
+    set_vec4_array(star_program, "star_lights", star_light_data.data(), MAX_STAR_LIGHTS);
+    set_vec4_array(star_program, "star_light_colors", star_light_color_data.data(), MAX_STAR_LIGHTS);
     set_vec3(star_program, "camera_position", camera_position);
     set_float(star_program, "time", static_cast<float>(current_time));
+    // The background and trails keep their display colour at the reference exposure.
+    set_float(point_program, "exposure", static_cast<float>(REFERENCE_EXPOSURE));
+    set_float(nebula_program, "exposure", static_cast<float>(REFERENCE_EXPOSURE));
+    set_int(line_program, "exposure", EXPOSURE_TEXTURE_UNIT);
+    bind_texture(LIGHT_TABLE_UNIT, light_table_texture);
+    bind_texture(EXPOSURE_TEXTURE_UNIT, exposure_targets[0].texture);
+    glActiveTexture(GL_TEXTURE0);
+}
 
-    glViewport(0, 0, width, height);
+static void draw_scene(const Mat4& projection, const Mat4& view, double far_plane, int width, int height,
+                       double current_time, double delta_time) {
+    set_scene_uniforms(projection, view, current_time);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDepthMask(GL_TRUE);
-    glClearColor(0.005f, 0.007f, 0.02f, 1.0f);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    ensure_render_targets(width, height);
+    glBindFramebuffer(GL_FRAMEBUFFER, hdr_fbo);
+    glViewport(0, 0, width, height);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    // Blended draws leave alpha alone; bodies write +1 (planet) or -1 (star) for the meter.
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
     draw_background(projection, view, width, height, far_plane);
 
     int count = visible_body_count();
     int planet_count = count - NUM_STARS;
+    glDisable(GL_BLEND);
     if (planet_count > 0) {
         glUseProgram(body_program);
         glBindVertexArray(body_vao);
@@ -2937,6 +3325,8 @@ static void draw_scene(const Mat4& projection, const Mat4& view, double far_plan
     glBindVertexArray(star_vao);
     glDrawElementsInstanced(GL_TRIANGLES, static_cast<GLsizei>(sphere_indices.size()), GL_UNSIGNED_INT, nullptr,
                             NUM_STARS);
+    glEnable(GL_BLEND);
+    if (show_atmospheres && show_planets) draw_atmospheres(projection, view);
 
     // Trails test against the finished body depth buffer without writing to it.
     if (show_trails) {
@@ -2951,6 +3341,7 @@ static void draw_scene(const Mat4& projection, const Mat4& view, double far_plan
         glDepthMask(GL_TRUE);
     }
 
+    post_process(width, height, delta_time);
     draw_system_labels(projection, view, width, height);
 }
 
@@ -2991,6 +3382,9 @@ static void release_gl_resources() {
     glDeleteBuffers(1, &sphere_buffer);
     for (GLuint p : {label_program, nebula_program, point_program, line_program, star_program, body_program})
         glDeleteProgram(p);
+    glDeleteTextures(1, &light_table_texture);
+    release_atmospheres();
+    release_post_processing();
 }
 
 // ============================================================
@@ -3101,7 +3495,7 @@ int main() {
     body_program = make_program(BODY_VERTEX_SHADER, BODY_FRAGMENT_SHADER);
     star_program = make_program(STAR_VERTEX_SHADER, STAR_FRAGMENT_SHADER);
     line_program = make_program(LINE_VERTEX_SHADER, LINE_FRAGMENT_SHADER);
-    nebula_program = make_program(NEBULA_VERTEX_SHADER, NEBULA_FRAGMENT_SHADER);
+    nebula_program = make_program(FULLSCREEN_VERTEX_SHADER, NEBULA_FRAGMENT_SHADER);
     label_program = make_program(LABEL_VERTEX_SHADER, LABEL_FRAGMENT_SHADER);
 
     set_vec4_array(nebula_program, "nebula_centers", nebula_centers_data.data(), NUM_NEBULAE);
@@ -3115,10 +3509,22 @@ int main() {
         for (double v : c) body_color_array.push_back(static_cast<float>(v));
     star_light_data.assign(MAX_STAR_LIGHTS * 4, 0.0f);
     star_light_color_data.assign(MAX_STAR_LIGHTS * 4, 0.0f);
-    for (int i = 0; i < NUM_STARS; ++i)
-        for (int k = 0; k < 3; ++k) star_light_color_data[i * 4 + k] = body_color_array[i * 3 + k];
-    set_int(body_program, "star_count", NUM_STARS);
-    set_vec4_array(body_program, "star_light_colors", star_light_color_data.data(), MAX_STAR_LIGHTS);
+    star_radius_data.assign(MAX_STAR_LIGHTS, 0.0f);
+    body_albedos.assign(NUM_BODIES, 0.0);
+    for (int i = 0; i < NUM_BODIES; ++i) {
+        std::array<float, 3> linear;
+        for (int k = 0; k < 3; ++k) {
+            float c = body_color_array[i * 3 + k];
+            linear[k] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        }
+        linear_body_colors.push_back(linear);
+        if (i >= NUM_STARS) body_albedos[i] = (linear[0] + linear[1] + linear[2]) / 3.0;
+    }
+    light_table_texture = make_texture(LIGHT_TABLE_WIDTH, NUM_BODIES, GL_RGBA32F, GL_RGBA, GL_NEAREST);
+    set_int(body_program, "light_table", LIGHT_TABLE_UNIT);
+    set_int(body_program, "first_body", NUM_STARS);
+    init_post_processing();
+    init_atmospheres();
 
     // Tags are rasterised in framebuffer pixels, so scale them by the display's content scale.
     {
@@ -3228,7 +3634,7 @@ int main() {
             double pixels_per_point = static_cast<double>(width) / std::max(win_w, 1);
             int scene_pixels = std::max(1, std::min(width, static_cast<int>(std::nearbyint(scene_width * pixels_per_point))));
             CameraMatrices cam = camera_matrices(shown_positions, shown_radii, static_cast<double>(scene_pixels) / height);
-            draw_scene(cam.projection, cam.view, cam.far_plane, scene_pixels, height, current_time);
+            draw_scene(cam.projection, cam.view, cam.far_plane, scene_pixels, height, current_time, delta_time);
             if (ui_mode != UiMode::None) draw_selection_marker(cam.projection, cam.view, scene_width, window_height);
             end_ui_frame();
             if (capture_requested) save_capture(width, height);

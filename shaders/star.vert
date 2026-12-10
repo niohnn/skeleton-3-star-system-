@@ -2,7 +2,6 @@
 
 in vec3 in_unit_position;
 in vec3 in_center;
-in vec3 in_color;
 in float in_radius;
 in vec3 in_rotation_axis;
 in float in_rotation_angle;
@@ -12,11 +11,13 @@ in float in_oblateness;
 uniform mat4 view;
 uniform mat4 projection;
 
-out vec3 vertex_color;
 out vec3 world_position;
 out vec3 world_normal;
 out vec3 surface_coordinates;
-flat out float star_seed;
+flat out float body_seed;
+flat out vec3 body_rotation_axis;
+flat out float star_radius;
+flat out int body_index;
 
 vec3 rotate_around_axis(vec3 v, vec3 axis, float angle) {
     float c = cos(angle);
@@ -36,8 +37,10 @@ void main() {
     world_position = in_center + position * in_radius;
     world_normal = normal;
     surface_coordinates = in_unit_position;
-    vertex_color = in_color;
-    star_seed = in_seed;
+    body_seed = in_seed;
+    body_rotation_axis = axis;
+    star_radius = in_radius;
+    body_index = gl_InstanceID;
 
     gl_Position = projection * view * vec4(world_position, 1.0);
 }
