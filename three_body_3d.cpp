@@ -152,6 +152,19 @@ static const double ROCKY_SHELL = 1.03;  // atmosphere top, in planet radii; cam
 static const double GAS_SHELL = 1.04;
 static const double SUBJECT_LUMINANCE = 0.005;  // metering ignores planet pixels darker than this (night side)
 static const double METER_CENTRE_SIGMA = 0.15;  // centre weighting of the meter, in frame widths
+// Lens glare: fractions of a star's light the camera spreads into a halo and into
+// diffraction spikes, with their scales in pixels.
+static const double GLARE_HALO_FRACTION = 0.01;
+static const double GLARE_HALO_CORE = 3.0;
+static const double GLARE_SPIKE_FRACTION = 0.002;
+static const double GLARE_SPIKE_SCALE = 6.0;
+static const double GLARE_SPIKE_ANGLE = 0.26;  // radians
+static const double GLARE_SPIKE_LENGTH = 180.0;  // e-folding length of a spike, pixels
+// The K-corona is about 1e-8 of the disk's brightness; it is raised, as the star radii are,
+// so that it shows at the planets' exposure when a planet covers the star.
+static const double CORONA_EXTENT = 4.0;  // star radii
+static const double CORONA_GAIN = 1e6;
+static const double CHROMOSPHERE_BRIGHTNESS = 5e-3;  // of the disk, at the limb
 
 // Simulation controls
 static bool paused = false;
@@ -167,6 +180,9 @@ static bool show_atmospheres = true;
 static bool show_bloom = true;
 static bool auto_exposure = true;
 static float exposure_ev = 0.0f;
+static bool show_glare = true;
+static bool show_corona = true;
+static bool show_vignette = true;
 
 // Interface palette (RGBA 0-1): the plate archive. Smoked plate glass, its green
 // cut edge, emulsion-white text, manila sleeve tags and red marking ink.
@@ -234,7 +250,8 @@ static std::string LABEL_VERTEX_SHADER, LABEL_FRAGMENT_SHADER, POINT_VERTEX_SHAD
     POINT_FRAGMENT_SHADER, LINE_VERTEX_SHADER, LINE_FRAGMENT_SHADER, BODY_VERTEX_SHADER,
     BODY_FRAGMENT_SHADER, STAR_VERTEX_SHADER, STAR_FRAGMENT_SHADER, FULLSCREEN_VERTEX_SHADER,
     NEBULA_FRAGMENT_SHADER, ATMOSPHERE_VERTEX_SHADER, ATMOSPHERE_FRAGMENT_SHADER, TONEMAP_FRAGMENT_SHADER,
-    BLOOM_DOWN_FRAGMENT_SHADER, BLOOM_UP_FRAGMENT_SHADER, METER_FRAGMENT_SHADER, EXPOSURE_FRAGMENT_SHADER;
+    BLOOM_DOWN_FRAGMENT_SHADER, BLOOM_UP_FRAGMENT_SHADER, METER_FRAGMENT_SHADER, EXPOSURE_FRAGMENT_SHADER,
+    GLARE_VERTEX_SHADER, GLARE_FRAGMENT_SHADER, CORONA_VERTEX_SHADER, CORONA_FRAGMENT_SHADER;
 
 static std::string shader_number(double value) { return fmt("%.9g", value); }
 
@@ -264,6 +281,21 @@ static void load_all_shaders() {
     METER_FRAGMENT_SHADER = load_shader("meter.frag", {{"SUBJECT_LUMINANCE", shader_number(SUBJECT_LUMINANCE)},
                                                        {"CENTRE_SIGMA", shader_number(METER_CENTRE_SIGMA)}});
     EXPOSURE_FRAGMENT_SHADER = load_shader("exposure.frag");
+    const std::pair<std::string, std::string> spike_fraction = {"SPIKE_FRACTION", shader_number(GLARE_SPIKE_FRACTION)};
+    const std::pair<std::string, std::string> spike_scale = {"SPIKE_SCALE", shader_number(GLARE_SPIKE_SCALE)};
+    const std::pair<std::string, std::string> spike_length = {"SPIKE_LENGTH", shader_number(GLARE_SPIKE_LENGTH)};
+    GLARE_VERTEX_SHADER = load_shader("glare.vert", {spike_fraction, spike_scale, spike_length});
+    GLARE_FRAGMENT_SHADER = load_shader("glare.frag", {spike_fraction, spike_scale, spike_length,
+                                                       {"HALO_FRACTION", shader_number(GLARE_HALO_FRACTION)},
+                                                       {"HALO_CORE", shader_number(GLARE_HALO_CORE)},
+                                                       {"SPIKE_ANGLE", shader_number(GLARE_SPIKE_ANGLE)}});
+    const std::pair<std::string, std::string> extent = {"CORONA_EXTENT", shader_number(CORONA_EXTENT)};
+    CORONA_VERTEX_SHADER = load_shader("corona.vert", {extent});
+    CORONA_FRAGMENT_SHADER = load_shader(
+        "corona.frag",
+        {max_lights, extent, {"CORONA_GAIN", shader_number(CORONA_GAIN)},
+         {"CHROMOSPHERE_BRIGHTNESS", shader_number(CHROMOSPHERE_BRIGHTNESS)}},
+        {"body_noise.glsl"});
 }
 
 // ============================================================
@@ -1852,7 +1884,9 @@ static void meter_exposure(double delta_time) {
     std::swap(exposure_targets[0], exposure_targets[1]);
 }
 
-// Resolve the HDR frame, meter it, add bloom and tonemap it onto the screen.
+static void draw_glare(int width, int height);
+
+// Resolve the HDR frame, meter it, add the stars' glare and bloom, and tonemap it onto the screen.
 static void post_process(int width, int height, double delta_time) {
     glBindFramebuffer(GL_READ_FRAMEBUFFER, hdr_fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolved.framebuffer);
@@ -1861,6 +1895,11 @@ static void post_process(int width, int height, double delta_time) {
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
     meter_exposure(delta_time);
+    if (show_glare) {
+        glBindFramebuffer(GL_FRAMEBUFFER, resolved.framebuffer);
+        glViewport(0, 0, width, height);
+        draw_glare(width, height);
+    }
     GLuint bloom_texture = show_bloom ? run_bloom() : resolved.texture;
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1869,6 +1908,9 @@ static void post_process(int width, int height, double delta_time) {
     bind_texture(2, bloom_texture);
     bind_texture(EXPOSURE_TEXTURE_UNIT, exposure_targets[0].texture);
     set_float(tonemap_program, "bloom_strength", show_bloom ? BLOOM_STRENGTH : 0.0f);
+    float tan_half = static_cast<float>(std::tan(FOV_DEGREES * PI / 180.0 * 0.5));
+    set_vec2(tonemap_program, "field_tangent", tan_half * width / height, tan_half);
+    set_int(tonemap_program, "use_vignette", show_vignette ? 1 : 0);
     glBindVertexArray(fullscreen_vao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glActiveTexture(GL_TEXTURE0);
@@ -2361,6 +2403,122 @@ static void update_camera(double delta_time) {
     bool boosted = key_held(GLFW_KEY_LEFT_SHIFT) || key_held(GLFW_KEY_RIGHT_SHIFT);
     double speed = CAMERA_SPEED * (boosted ? CAMERA_BOOST : 1.0);
     move_camera_by(movement / length * speed * delta_time);
+}
+
+// ============================================================
+// STAR GLARE AND CORONA
+// Glare: the camera's point spread function around each star, added to the resolved
+// frame before bloom. Its flux is the star's irradiance at the camera, times the part
+// of the disk no body covers. Corona: drawn beside each star in the scene itself.
+// ============================================================
+
+static GLuint glare_program, glare_vao, glare_buffer, corona_program, corona_vao;
+static std::vector<float> glare_data;  // per star: centre x y (pixels), flux, colour rgb, disk radius (pixels)
+static int glare_count = 0;
+
+// Area where two disks of radius a and b, centres d apart, overlap.
+static double disk_overlap(double a, double b, double d) {
+    if (d >= a + b) return 0.0;
+    if (d <= std::fabs(a - b)) return PI * std::min(a, b) * std::min(a, b);
+    double x = (d * d + a * a - b * b) / (2.0 * d);
+    return a * a * std::acos(std::clamp(x / a, -1.0, 1.0)) +
+           b * b * std::acos(std::clamp((d - x) / b, -1.0, 1.0)) - d * std::sqrt(std::max(a * a - x * x, 0.0));
+}
+
+// Fraction of star i's disk, seen from the camera, that no nearer visible body covers.
+static double star_visible_fraction(int i) {
+    Vec3 to_star = camera_body_positions[i] - camera_position;
+    double distance = norm(to_star);
+    double star_angle = std::asin(std::min(camera_body_radii[i] / distance, 1.0));
+    double visible = 1.0;
+    for (int j = 0; j < visible_body_count(); ++j) {
+        if (j == i) continue;
+        Vec3 to_body = camera_body_positions[j] - camera_position;
+        double body_distance = norm(to_body);
+        if (body_distance >= distance || body_distance <= camera_body_radii[j]) continue;
+        double body_angle = std::asin(std::min(camera_body_radii[j] / body_distance, 1.0));
+        double separation = std::acos(std::clamp(dot(to_star / distance, to_body / body_distance), -1.0, 1.0));
+        visible *= 1.0 - disk_overlap(star_angle, body_angle, separation) / (PI * star_angle * star_angle);
+    }
+    return std::clamp(visible, 0.0, 1.0);
+}
+
+static void update_glare(const Mat4& projection, const Mat4& view, int width, int height) {
+    glare_data.clear();
+    glare_count = 0;
+    Mat4 view_projection = mat_mul(projection, view);
+    double pixel_angle = 2.0 * std::tan(FOV_DEGREES * PI / 180.0 * 0.5) / height;
+    for (int i = 0; i < NUM_STARS; ++i) {
+        Vec3 c = camera_body_positions[i];
+        double distance = norm(c - camera_position);
+        if (distance <= camera_body_radii[i]) continue;
+        auto clip = mat_vec(view_projection, {c.x, c.y, c.z, 1.0});
+        if (clip[3] <= 0.0) continue;
+        double x = (clip[0] / clip[3] + 1.0) * 0.5 * width, y = (clip[1] / clip[3] + 1.0) * 0.5 * height;
+        if (std::fabs(x - width * 0.5) > width * 2.0 || std::fabs(y - height * 0.5) > height * 2.0) continue;
+        double visible = star_visible_fraction(i);
+        if (visible <= 0.0) continue;
+        // Disk radiance L / (pi R^2) times its solid angle pi (R/d)^2 is the irradiance L / d^2.
+        double irradiance = star_light_data[i * 4 + 3] / (distance * distance);
+        double flux = irradiance * visible / (pixel_angle * pixel_angle);
+        glare_data.insert(glare_data.end(), {static_cast<float>(x), static_cast<float>(y), static_cast<float>(flux),
+                                             star_light_color_data[i * 4], star_light_color_data[i * 4 + 1],
+                                             star_light_color_data[i * 4 + 2],
+                                             static_cast<float>(std::asin(camera_body_radii[i] / distance) / pixel_angle)});
+        ++glare_count;
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, glare_buffer);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, glare_data.size() * sizeof(float), glare_data.data());
+}
+
+// Into the bound float target: colour adds up, alpha (the meter's mask) stays.
+static void draw_glare(int width, int height) {
+    if (glare_count == 0) return;
+    set_vec2(glare_program, "resolution", static_cast<float>(width), static_cast<float>(height));
+    bind_texture(EXPOSURE_TEXTURE_UNIT, exposure_targets[0].texture);
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
+    glBindVertexArray(glare_vao);
+    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, glare_count);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    glDisable(GL_BLEND);
+    glActiveTexture(GL_TEXTURE0);
+}
+
+static void draw_corona(const Mat4& projection, const Mat4& view, double current_time) {
+    set_mat4(corona_program, "view", gl_matrix(view));
+    set_mat4(corona_program, "projection", gl_matrix(projection));
+    set_vec4_array(corona_program, "star_lights", star_light_data.data(), MAX_STAR_LIGHTS);
+    set_vec4_array(corona_program, "star_light_colors", star_light_color_data.data(), MAX_STAR_LIGHTS);
+    set_float(corona_program, "time", static_cast<float>(current_time));
+    glDepthMask(GL_FALSE);
+    glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
+    glBindVertexArray(corona_vao);
+    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, NUM_STARS);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    glDepthMask(GL_TRUE);
+}
+
+static void init_glare_and_corona(const std::vector<Attrib>& body_instance_attribs) {
+    glare_program = make_program(GLARE_VERTEX_SHADER, GLARE_FRAGMENT_SHADER);
+    set_int(glare_program, "exposure", EXPOSURE_TEXTURE_UNIT);
+    glGenBuffers(1, &glare_buffer);
+    glBindBuffer(GL_ARRAY_BUFFER, glare_buffer);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(NUM_STARS) * 7 * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
+    glGenVertexArrays(1, &glare_vao);
+    bind_attribs(glare_vao, glare_program, glare_buffer, {{"in_center", 2}, {"in_flux", 1}, {"in_color", 3}, {"in_disk", 1}}, 1);
+
+    corona_program = make_program(CORONA_VERTEX_SHADER, CORONA_FRAGMENT_SHADER);
+    glGenVertexArrays(1, &corona_vao);
+    bind_attribs(corona_vao, corona_program, body_buffer, body_instance_attribs, 1);
+}
+
+static void release_glare_and_corona() {
+    glDeleteVertexArrays(1, &glare_vao);
+    glDeleteVertexArrays(1, &corona_vao);
+    glDeleteBuffers(1, &glare_buffer);
+    glDeleteProgram(glare_program);
+    glDeleteProgram(corona_program);
 }
 
 // ============================================================
@@ -2859,7 +3017,10 @@ static void draw_lighting_options() {
                                                std::tuple{"Atmospheres", "##atmospheres", &show_atmospheres},
                                                std::tuple{"Planetshine", "##planetshine", &show_planetshine},
                                                std::tuple{"Star colour", "##star_colour", &show_star_colour},
+                                               std::tuple{"Corona", "##corona", &show_corona},
+                                               std::tuple{"Glare", "##glare", &show_glare},
                                                std::tuple{"Bloom", "##bloom", &show_bloom},
+                                               std::tuple{"Vignette", "##vignette", &show_vignette},
                                                std::tuple{"Auto exposure", "##auto_exposure", &auto_exposure}}) {
             form_row(label);
             ImGui::Checkbox(id, value);
@@ -3320,6 +3481,7 @@ static void draw_scene(const Mat4& projection, const Mat4& view, double far_plan
     glDrawElementsInstanced(GL_TRIANGLES, static_cast<GLsizei>(sphere_indices.size()), GL_UNSIGNED_INT, nullptr,
                             NUM_STARS);
     glEnable(GL_BLEND);
+    if (show_corona) draw_corona(projection, view, current_time);
     if (show_atmospheres && show_planets) draw_atmospheres(projection, view);
 
     // Trails test against the finished body depth buffer without writing to it.
@@ -3335,6 +3497,7 @@ static void draw_scene(const Mat4& projection, const Mat4& view, double far_plan
         glDepthMask(GL_TRUE);
     }
 
+    if (show_glare) update_glare(projection, view, width, height);
     post_process(width, height, delta_time);
     draw_system_labels(projection, view, width, height);
 }
@@ -3378,6 +3541,7 @@ static void release_gl_resources() {
         glDeleteProgram(p);
     glDeleteTextures(1, &light_table_texture);
     release_atmospheres();
+    release_glare_and_corona();
     release_post_processing();
 }
 
@@ -3554,6 +3718,7 @@ int main() {
     bind_attribs(star_vao, star_program, body_buffer, body_instance_attribs, 1);
     glBindVertexArray(star_vao);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sphere_index_buffer);
+    init_glare_and_corona(body_instance_attribs);
 
     // Trajectories
     trail_vaos.assign(NUM_BODIES, 0);

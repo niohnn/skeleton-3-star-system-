@@ -6,6 +6,8 @@ uniform sampler2D hdr;
 uniform sampler2D bloom;
 uniform float bloom_strength;
 uniform sampler2D exposure;
+uniform vec2 field_tangent;  // tan of the half field of view, x and y
+uniform int use_vignette;
 
 out vec4 frag_color;
 
@@ -33,6 +35,12 @@ vec3 film(vec3 x) {
 void main() {
     vec3 glare = texture(bloom, uv).rgb / float(BLOOM_LEVELS);
     vec3 color = mix(texture(hdr, uv).rgb, glare, bloom_strength);
+    // Natural vignetting of a lens: the image falls off as cos^4 of the field angle.
+    if (use_vignette == 1) {
+        vec2 tangent = (uv * 2.0 - 1.0) * field_tangent;
+        float cos2 = 1.0 / (1.0 + dot(tangent, tangent));
+        color *= cos2 * cos2;
+    }
     vec3 display = linear_to_srgb(film(max(color, 0.0) * texelFetch(exposure, ivec2(0), 0).r));
     // Half a step of noise hides 8-bit banding in the faint glare.
     float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
