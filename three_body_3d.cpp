@@ -28,6 +28,9 @@
 #include "imgui_impl_opengl3.h"
 #include "implot.h"
 #include "physics.hpp"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "stb_image_write.h"
 #include "stb_truetype.h"
 
@@ -2988,6 +2991,10 @@ static void release_gl_resources() {
 // ============================================================
 
 int main() {
+#ifdef _OPENMP
+    omp_set_num_threads(4);  // limit OpenMP to 4 threads; change the number to taste
+    std::printf("OpenMP threads: %d\n", omp_get_max_threads());
+#endif
     // ---- world ----
     init_world();
     history_times.assign(HISTORY_CAPACITY, 0.0);
