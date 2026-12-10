@@ -1,12 +1,6 @@
-#ifdef __APPLE__
-// macOS ships the core profile functions itself; GLEW is only needed elsewhere.
-#define GL_SILENCE_DEPRECATION
-#include <OpenGL/gl3.h>
+#include <glad/gl.h>
+// glad must come first.
 #define GLFW_INCLUDE_NONE
-#else
-#include <GL/glew.h>
-// GLEW must come first.
-#endif
 #include <GLFW/glfw3.h>
 #include <cstdio>
 #include <algorithm>
@@ -3458,31 +3452,11 @@ int main() {
       throw std::runtime_error("Could not create OpenGL window.");
 }
 
-// Activate OpenGL context BEFORE initializing GLEW
+    // The context must be current before glad loads the OpenGL functions.
     glfwMakeContextCurrent(window);
     glfwSwapInterval(0);
-
-    glfwMakeContextCurrent(window);
-    glfwSwapInterval(0);
-
-    const GLubyte* version = glGetString(GL_VERSION);
-
-    std::fprintf(stderr, "OpenGL version: %s\n",
-      version ? reinterpret_cast<const char*>(version) : "NULL");
-
-#ifndef __APPLE__
-    glewExperimental = GL_TRUE;
-    GLenum err = glewInit();
-
-    std::fprintf(stderr, "GLEW error code: %u\n", err);
-
-    if (err != GLEW_OK) {
-    const GLubyte* description = glewGetErrorString(err);
-    std::fprintf(stderr, "GLEW error: %s\n",
-        description ? reinterpret_cast<const char*>(description) : "Unknown");
-    throw std::runtime_error("GLEW initialization failed.");
-}
-#endif
+    if (!gladLoadGL(glfwGetProcAddress)) throw std::runtime_error("Could not load OpenGL 3.3 functions.");
+    std::printf("OpenGL version: %s\n", reinterpret_cast<const char*>(glGetString(GL_VERSION)));
 
     glGetError();
     glEnable(GL_PROGRAM_POINT_SIZE);

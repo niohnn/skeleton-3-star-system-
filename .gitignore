@@ -1,0 +1,26 @@
+# Build output
+build/
+cmake-build-*/
+out/
+threebody
+*.exe
+*.o
+*.obj
+
+# Stills saved with F12
+captures/
+
+# Editors and OS files
+.vs/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Python leftovers (the Python version lives on other branches)
+__pycache__/
+.venv/
+studies/out/
+
+# Claude Code local settings
+.claude/settings.local.json
