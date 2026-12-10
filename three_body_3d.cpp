@@ -228,7 +228,7 @@ static void load_all_shaders() {
         load_shader("body.frag", {{"MAX_STAR_LIGHTS", std::to_string(MAX_STAR_LIGHTS)}}, "body_noise.glsl");
     STAR_VERTEX_SHADER = load_shader("star.vert");
     STAR_FRAGMENT_SHADER = load_shader("star.frag");
-    NEBULA_VERTEX_SHADER = load_shader("nebula.vert");
+    NEBULA_VERTEX_SHADER = load_shader("fullscreen.vert");
     NEBULA_FRAGMENT_SHADER = load_shader("nebula.frag", {{"NUM_NEBULAE", std::to_string(NUM_NEBULAE)}});
 }
 
