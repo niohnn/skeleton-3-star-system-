@@ -1,5 +1,12 @@
+#ifdef __APPLE__
+// macOS ships the core profile functions itself; GLEW is only needed elsewhere.
+#define GL_SILENCE_DEPRECATION
+#include <OpenGL/gl3.h>
+#define GLFW_INCLUDE_NONE
+#else
 #include <GL/glew.h>
 // GLEW must come first.
+#endif
 #include <GLFW/glfw3.h>
 #include <cstdio>
 #include <algorithm>
@@ -3034,7 +3041,9 @@ int main() {
         for (int m : system_body_indices[s]) body_system[m] = static_cast<int>(s);
 
     // ---- OpenGL initialization ----
-   glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_X11);
+#ifdef __linux__
+    glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_X11);
+#endif
 
     if (!glfwInit()) {
     throw std::runtime_error("Could not initialize GLFW.");
@@ -3062,13 +3071,13 @@ int main() {
     glfwMakeContextCurrent(window);
     glfwSwapInterval(0);
 
-    glewExperimental = GL_TRUE;
-
     const GLubyte* version = glGetString(GL_VERSION);
 
     std::fprintf(stderr, "OpenGL version: %s\n",
       version ? reinterpret_cast<const char*>(version) : "NULL");
 
+#ifndef __APPLE__
+    glewExperimental = GL_TRUE;
     GLenum err = glewInit();
 
     std::fprintf(stderr, "GLEW error code: %u\n", err);
@@ -3079,6 +3088,7 @@ int main() {
         description ? reinterpret_cast<const char*>(description) : "Unknown");
     throw std::runtime_error("GLEW initialization failed.");
 }
+#endif
 
     glGetError();
     glEnable(GL_PROGRAM_POINT_SIZE);
