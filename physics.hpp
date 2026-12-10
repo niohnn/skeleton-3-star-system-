@@ -86,6 +86,200 @@ inline Doubles luminosity(const Doubles& masses) {
 }
 
 // ============================================================
+// STARLIGHT
+// ============================================================
+
+constexpr double SUN_TEMPERATURE_K = 5772.0;
+constexpr double SUN_RADIUS_AU = 0.00465047;
+constexpr double PLANCK_C2 = 1.4387769e-2;  // hc/k in m K
+constexpr std::array<double, 3> REC709_LUMA = {0.2126, 0.7152, 0.0722};
+constexpr double XYZ_TO_LINEAR_SRGB[3][3] = {
+    {3.2406, -1.5372, -0.4986},
+    {-0.9689, 1.8758, 0.0415},
+    {0.0557, -0.2040, 1.0570},
+};
+
+using Rgb3 = std::array<double, 3>;
+
+inline double luma(const Rgb3& c) {
+    return c[0] * REC709_LUMA[0] + c[1] * REC709_LUMA[1] + c[2] * REC709_LUMA[2];
+}
+
+// Effective temperature in K from L = 4 pi R^2 sigma T^4, relative to the Sun.
+inline double star_temperature(double mass, double radius_au) {
+    double radius = std::max(radius_au / SUN_RADIUS_AU, 1e-12);
+    return SUN_TEMPERATURE_K * std::pow(luminosity(mass) / (radius * radius), 0.25);
+}
+
+inline double cie_lobe(double wavelength, double mean, double left, double right) {
+    double t = (wavelength - mean) / (wavelength < mean ? left : right);
+    return std::exp(-0.5 * t * t);
+}
+
+// Colour matching functions, multi-lobe fit of Wyman, Sloan and Shirley (2013).
+inline Rgb3 cie_1931(double w) {
+    return {1.056 * cie_lobe(w, 599.8, 37.9, 31.0) + 0.362 * cie_lobe(w, 442.0, 16.0, 26.7) -
+                0.065 * cie_lobe(w, 501.1, 20.4, 26.2),
+            0.821 * cie_lobe(w, 568.8, 46.9, 40.5) + 0.286 * cie_lobe(w, 530.9, 16.3, 31.1),
+            1.217 * cie_lobe(w, 437.0, 11.8, 36.0) + 0.681 * cie_lobe(w, 459.0, 26.0, 13.8)};
+}
+
+// Linear Rec. 709 colour of a blackbody, scaled to unit luminance. Below 500 K the
+// visible spectrum underflows, so colder bodies get the 500 K colour.
+inline Rgb3 blackbody_rgb(double temperature) {
+    temperature = std::max(temperature, 500.0);
+    Rgb3 xyz{};
+    for (double wavelength = 380.0; wavelength < 781.0; wavelength += 5.0) {
+        double metres = wavelength * 1e-9;
+        double planck = std::pow(metres, -5.0) / std::expm1(PLANCK_C2 / (metres * temperature));
+        Rgb3 cmf = cie_1931(wavelength);
+        for (int k = 0; k < 3; ++k) xyz[k] += planck * cmf[k];
+    }
+    Rgb3 rgb{};
+    for (int r = 0; r < 3; ++r) {
+        for (int k = 0; k < 3; ++k) rgb[r] += XYZ_TO_LINEAR_SRGB[r][k] * xyz[k];
+        rgb[r] = std::max(rgb[r], 0.0);
+    }
+    double y = luma(rgb);
+    for (double& v : rgb) v /= y;
+    return rgb;
+}
+
+// Per-body rows of the renderer's light table (RGBA texels):
+//   texel 0: centre xyz, radius
+//   star slot k, texels 1+3k..3+3k: star, occluder count, occluders 0..7, 0, 0
+//   bounce slot b, texels 13+2b and 14+2b: source body, 0, 0, 0 / irradiance rgb, 0
+constexpr int STARS_PER_RECEIVER = 4;
+constexpr int OCCLUDERS_PER_STAR = 8;
+constexpr int BOUNCES_PER_RECEIVER = 4;
+constexpr int STAR_SLOT_TEXEL = 1;
+constexpr int BOUNCE_SLOT_TEXEL = STAR_SLOT_TEXEL + 3 * STARS_PER_RECEIVER;
+constexpr int LIGHT_TABLE_WIDTH = BOUNCE_SLOT_TEXEL + 2 * BOUNCES_PER_RECEIVER;
+
+// Indices of the k largest values, largest first; only values > 0 count.
+inline std::vector<int> strongest(const Doubles& values, int k) {
+    std::vector<int> order(values.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<int>(i);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return values[a] > values[b]; });
+    std::vector<int> out;
+    for (int i : order) {
+        if (static_cast<int>(out.size()) == k || !(values[i] > 0.0)) break;
+        out.push_back(i);
+    }
+    return out;
+}
+
+// Bodies that may cut the line from the receiver to the star, nearest the line first,
+// at most OCCLUDERS_PER_STAR of them.
+inline std::vector<int> shadow_casters(const Vec3s& pos, const Doubles& radii, int receiver, int star,
+                                       int count) {
+    Vec3 start = pos[receiver];
+    Vec3 axis = pos[star] - start;
+    double length2 = std::max(dot(axis, axis), 1e-30);
+    double reach = std::max(radii[receiver], radii[star]);
+    std::vector<std::pair<double, int>> found;
+    for (int j = 0; j < count; ++j) {
+        if (j == receiver || j == star || !(radii[j] > 0.0)) continue;
+        Vec3 relative = pos[j] - start;
+        double t = dot(relative, axis) / length2;
+        double gap = norm(relative - t * axis) - radii[j];
+        if (t > 0.0 && t < 1.0 && gap < reach) found.push_back({gap, j});
+    }
+    std::stable_sort(found.begin(), found.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<int> out;
+    for (size_t k = 0; k < found.size() && k < static_cast<size_t>(OCCLUDERS_PER_STAR); ++k)
+        out.push_back(found[k].second);
+    return out;
+}
+
+// Brightness of a Lambert sphere at phase angle alpha, relative to full phase.
+inline double lambert_phase(double alpha) {
+    return (std::sin(alpha) + (PI - alpha) * std::cos(alpha)) / PI;
+}
+
+// Starlight that body `source` reflects (as a Lambert sphere) onto the centre of `receiver`.
+inline Rgb3 reflected_irradiance(const Vec3s& pos, const Doubles& radii, double albedo, int source,
+                                 int receiver, const Doubles& star_luminosities,
+                                 const std::vector<Rgb3>& star_colours) {
+    Vec3 to_receiver = pos[receiver] - pos[source];
+    double receiver_distance2 = std::max(dot(to_receiver, to_receiver), 1e-30);
+    Vec3 receiver_dir = to_receiver / std::sqrt(receiver_distance2);
+    double scale = 2.0 * albedo / 3.0 * radii[source] * radii[source] / receiver_distance2;
+    Rgb3 out{};
+    for (size_t s = 0; s < star_luminosities.size(); ++s) {
+        Vec3 to_star = pos[s] - pos[source];
+        double star_distance2 = std::max(dot(to_star, to_star), 1e-30);
+        Vec3 star_dir = to_star / std::sqrt(star_distance2);
+        double phase = lambert_phase(std::acos(std::clamp(dot(star_dir, receiver_dir), -1.0, 1.0)));
+        double irradiance = phase * star_luminosities[s] / star_distance2 * scale;
+        for (int c = 0; c < 3; ++c) out[c] += irradiance * star_colours[s][c];
+    }
+    return out;
+}
+
+// Per-body light and shadow-caster lists for the renderer, LIGHT_TABLE_WIDTH RGBA texels a
+// row; bodies past count take no part. Without albedos there is no planetshine.
+inline std::vector<float> build_light_table(const Vec3s& pos, const Doubles& radii,
+                                            const Doubles& star_luminosities, int count,
+                                            const Doubles* albedos,
+                                            const std::vector<Rgb3>& star_colours) {
+    const int n = static_cast<int>(pos.size());
+    const int row = LIGHT_TABLE_WIDTH * 4;
+    std::vector<float> table(static_cast<size_t>(n) * row, 0.0f);
+    auto texel = [&](int body, int t) { return &table[static_cast<size_t>(body) * row + t * 4]; };
+    for (int i = 0; i < n; ++i) {
+        float* centre = texel(i, 0);
+        centre[0] = static_cast<float>(pos[i].x);
+        centre[1] = static_cast<float>(pos[i].y);
+        centre[2] = static_cast<float>(pos[i].z);
+        centre[3] = static_cast<float>(radii[i]);
+        for (int k = 0; k < STARS_PER_RECEIVER; ++k) texel(i, STAR_SLOT_TEXEL + 3 * k)[0] = -1.0f;
+        for (int b = 0; b < BOUNCES_PER_RECEIVER; ++b) texel(i, BOUNCE_SLOT_TEXEL + 2 * b)[0] = -1.0f;
+    }
+
+    const int n_stars = std::min(static_cast<int>(star_luminosities.size()), count);
+    for (int r = 0; r < count; ++r) {
+        Doubles irradiance(n_stars, 0.0);
+        for (int s = 0; s < n_stars; ++s) {
+            Vec3 to_star = pos[s] - pos[r];
+            if (s != r) irradiance[s] = star_luminosities[s] / std::max(dot(to_star, to_star), 1e-30);
+        }
+        std::vector<int> stars = strongest(irradiance, STARS_PER_RECEIVER);
+        for (int k = 0; k < STARS_PER_RECEIVER; ++k) {
+            float slot[12];
+            std::fill(slot, slot + 12, -1.0f);
+            slot[1] = slot[10] = slot[11] = 0.0f;
+            if (k < static_cast<int>(stars.size())) {
+                std::vector<int> casters = shadow_casters(pos, radii, r, stars[k], count);
+                slot[0] = static_cast<float>(stars[k]);
+                slot[1] = static_cast<float>(casters.size());
+                for (size_t c = 0; c < casters.size(); ++c) slot[2 + c] = static_cast<float>(casters[c]);
+            }
+            std::copy(slot, slot + 12, texel(r, STAR_SLOT_TEXEL + 3 * k));
+        }
+    }
+
+    if (albedos == nullptr) return table;
+    for (int r = n_stars; r < count; ++r) {
+        std::vector<Rgb3> bounce(count, Rgb3{});
+        Doubles brightness(count, 0.0);
+        for (int j = 0; j < count; ++j) {
+            if (j == r || !((*albedos)[j] > 0.0)) continue;
+            bounce[j] = reflected_irradiance(pos, radii, (*albedos)[j], j, r, star_luminosities, star_colours);
+            brightness[j] = luma(bounce[j]);
+        }
+        std::vector<int> sources = strongest(brightness, BOUNCES_PER_RECEIVER);
+        for (size_t b = 0; b < sources.size(); ++b) {
+            texel(r, BOUNCE_SLOT_TEXEL + 2 * static_cast<int>(b))[0] = static_cast<float>(sources[b]);
+            float* irradiance = texel(r, BOUNCE_SLOT_TEXEL + 2 * static_cast<int>(b) + 1);
+            for (int c = 0; c < 3; ++c) irradiance[c] = static_cast<float>(bounce[sources[b]][c]);
+        }
+    }
+    return table;
+}
+
+// ============================================================
 // GRAVITY
 // ============================================================
 
