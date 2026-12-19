@@ -339,6 +339,21 @@ static const std::vector<PlanetRow> TRINARY_PLANET_TABLE = {
     {"Gas 4", "gas", 16.1, 5.0e-4, 0.3, 3.66, {0.85, 0.72, 0.58}, 12.0},
 };
 
+struct MoonRow {
+    std::string name;
+    // Parent planet index, mass fraction, density (g/cm^3), and orbit in parent radii.
+    int parent_planet;
+    double mass_fraction, density, orbit_radius_planet_radii, phase, inclination_degrees;
+    double rotation_period_hours;
+    Rgb color;
+};
+static const std::vector<MoonRow> TRINARY_MOON_TABLE = {
+    {"Rock 4 I", 3, 0.0020, 3.3, 8.0, 0.7, 3.0, 48.0, {0.62, 0.58, 0.52}},
+    {"Gas 1 I", 6, 0.00015, 1.5, 8.0, 1.8, 2.0, 80.0, {0.68, 0.76, 0.82}},
+    {"Gas 1 II", 6, 0.00005, 1.2, 15.0, 3.9, 4.0, 112.0, {0.78, 0.72, 0.62}},
+    {"Gas 3 I", 8, 0.00010, 1.6, 9.0, 2.5, 1.0, 96.0, {0.66, 0.74, 0.78}},
+};
+
 static const double GOLDEN_ANGLE = 2.399963229728653;
 
 // Circular orbits around the origin, spread by the golden angle and slightly inclined.
@@ -377,19 +392,25 @@ static std::vector<double> planet_rotation_period_hours, planet_masses, planet_d
 static std::vector<Rgb> planet_colors;
 static Vec3s planet_positions, planet_velocities;
 
+static std::vector<std::string> moon_names;
+static std::vector<double> moon_rotation_period_hours, moon_masses, moon_densities,
+    moon_orbit_radii, moon_orbit_phases, moon_orbit_inclinations, moon_sizes;
+static std::vector<int> moon_parent_planet_indices;
+static std::vector<Rgb> moon_colors;
+
 static std::vector<std::string> system_names = {
     "The Trinary",   "Neonwake",   "Glass Meridian",    "Rustbelt Reach", "Blue Static",
     "Ghostline",     "Chrome Orchard", "Nightmarket",   "The Major Leagues",
 };
 static std::vector<std::vector<int>> system_star_indices, system_planet_indices;
 
-static int NUM_STARS = 0, NUM_PLANETS = 0, NUM_BODIES = 0;
+static int NUM_STARS = 0, NUM_PLANETS = 0, NUM_MOONS = 0, NUM_BODIES = 0;
 static Doubles masses, densities, volumes_km3, collision_radii;
 static Vec3s positions, velocities;
 static std::vector<std::string> star_names, body_names;
 
-static Doubles star_rotation_period_years, planet_rotation_period_years, rotation_period_years,
-    rotation_phases;
+static Doubles star_rotation_period_years, planet_rotation_period_years, moon_rotation_period_years,
+    rotation_period_years, rotation_phases;
 static Vec3s rotation_axes;
 
 static const double MIN_MASS_SOLAR = 1e-12;
@@ -416,6 +437,110 @@ static Vec3 weighted_average(const Vec3s& values, const Doubles& weights, const 
         total += weights[i];
     }
     return sum / total;
+}
+
+static void append_moon_data(const MoonRow& moon) {
+    if (moon.parent_planet < 0 || moon.parent_planet >= static_cast<int>(TRINARY_PLANET_TABLE.size()))
+        throw std::runtime_error("Moon has an invalid trinary parent planet: " + moon.name);
+    if (!(std::isfinite(moon.mass_fraction) && moon.mass_fraction > 0.0 && moon.mass_fraction <= 0.02 &&
+          std::isfinite(moon.density) && moon.density > 0.0 &&
+          std::isfinite(moon.orbit_radius_planet_radii) && moon.orbit_radius_planet_radii > 0.0))
+        throw std::runtime_error("Moon has invalid physical properties: " + moon.name);
+
+    int parent = moon.parent_planet;
+    double parent_radius = sphere_radius_au(planet_masses[parent], planet_densities[parent]);
+    double moon_mass = planet_masses[parent] * moon.mass_fraction;
+    double moon_radius = sphere_radius_au(moon_mass, moon.density);
+    double hill_radius =
+        planet_orbit_radii[parent] * std::cbrt(planet_masses[parent] / (3.0 * star_masses[0]));
+    double roche_limit =
+        2.44 * parent_radius * std::cbrt(planet_densities[parent] / moon.density);
+    double orbit_radius = moon.orbit_radius_planet_radii * parent_radius;
+
+    if (!(moon_radius <= 0.30 * parent_radius && orbit_radius >= 8.0 * parent_radius &&
+          orbit_radius > std::max(parent_radius + moon_radius, roche_limit) &&
+          orbit_radius <= 0.20 * hill_radius))
+        throw std::runtime_error("Moon has implausible size or an unstable orbit: " + moon.name);
+
+    double rotation_period_hours = moon.rotation_period_hours;
+    if (!(rotation_period_hours > 0.0)) {
+        double period_years =
+            2.0 * PI * std::sqrt(std::pow(orbit_radius, 3) / (G * (planet_masses[parent] + moon_mass)));
+        rotation_period_hours = period_years * 24.0 * DAYS_PER_YEAR;
+    }
+
+    moon_names.push_back(moon.name);
+    moon_parent_planet_indices.push_back(parent);
+    moon_rotation_period_hours.push_back(rotation_period_hours);
+    moon_masses.push_back(moon_mass);
+    moon_densities.push_back(moon.density);
+    moon_orbit_radii.push_back(orbit_radius);
+    moon_orbit_phases.push_back(moon.phase);
+    moon_orbit_inclinations.push_back(moon.inclination_degrees * PI / 180.0);
+    moon_colors.push_back(moon.color);
+    moon_sizes.push_back(std::clamp(planet_sizes[parent] * moon_radius / parent_radius, 0.6, 2.0));
+}
+
+static void initialize_moon_states(Vec3s& body_positions, Vec3s& body_velocities,
+                                   const Doubles& body_masses) {
+    const std::vector<int>& planet_indices = system_planet_indices[0];
+    const std::vector<int>& star_indices = system_star_indices[0];
+    Vec3 system_center = weighted_average(body_positions, body_masses, star_indices);
+    Vec3 system_velocity = weighted_average(body_velocities, body_masses, star_indices);
+
+    for (int planet_index : planet_indices) {
+        int parent_body = NUM_STARS + planet_index;
+        std::vector<int> satellites;
+        for (int i = 0; i < NUM_MOONS; ++i)
+            if (moon_parent_planet_indices[i] == planet_index) satellites.push_back(i);
+        if (satellites.empty()) continue;
+
+        Vec3 normal = cross(body_positions[parent_body] - system_center,
+                            body_velocities[parent_body] - system_velocity);
+        if (norm(normal) < 1e-12) normal = {0.0, 0.0, 1.0};
+        normal /= norm(normal);
+
+        Vec3 reference = std::fabs(normal.z) < 0.9 ? Vec3{0.0, 0.0, 1.0} : Vec3{0.0, 1.0, 0.0};
+        Vec3 tangent = cross(normal, reference);
+        tangent /= norm(tangent);
+        Vec3 bitangent = cross(normal, tangent);
+
+        Vec3 weighted_offset, weighted_velocity;
+        double total_mass = body_masses[parent_body];
+        std::vector<Vec3> relative_positions, relative_velocities;
+        relative_positions.reserve(satellites.size());
+        relative_velocities.reserve(satellites.size());
+        for (int satellite : satellites) {
+            double inclination = moon_orbit_inclinations[satellite];
+            Vec3 tilt_direction = std::cos(moon_orbit_phases[satellite]) * tangent +
+                                  std::sin(moon_orbit_phases[satellite]) * bitangent;
+            Vec3 moon_normal = std::cos(inclination) * normal + std::sin(inclination) * tilt_direction;
+            Vec3 orbit_u = tangent - dot(tangent, moon_normal) * moon_normal;
+            orbit_u /= norm(orbit_u);
+            Vec3 orbit_v = cross(moon_normal, orbit_u);
+            double phase = moon_orbit_phases[satellite];
+            Vec3 radial = std::cos(phase) * orbit_u + std::sin(phase) * orbit_v;
+            Vec3 orbital_tangent = -std::sin(phase) * orbit_u + std::cos(phase) * orbit_v;
+            double radius = moon_orbit_radii[satellite];
+            double moon_mass = moon_masses[satellite];
+            Vec3 relative_position = radius * radial;
+            Vec3 relative_velocity =
+                std::sqrt(G * (body_masses[parent_body] + moon_mass) / radius) * orbital_tangent;
+            relative_positions.push_back(relative_position);
+            relative_velocities.push_back(relative_velocity);
+            weighted_offset += moon_mass * relative_position;
+            weighted_velocity += moon_mass * relative_velocity;
+            total_mass += moon_mass;
+        }
+
+        body_positions[parent_body] -= weighted_offset / total_mass;
+        body_velocities[parent_body] -= weighted_velocity / total_mass;
+        for (size_t i = 0; i < satellites.size(); ++i) {
+            int moon_body = NUM_STARS + NUM_PLANETS + satellites[i];
+            body_positions[moon_body] = body_positions[parent_body] + relative_positions[i];
+            body_velocities[moon_body] = body_velocities[parent_body] + relative_velocities[i];
+        }
+    }
 }
 
 static void update_body_physics(int body_index = -1);
@@ -616,15 +741,19 @@ static std::vector<T> concat(std::vector<T> a, const std::vector<T>& b) {
 static void combine_bodies() {
     NUM_STARS = static_cast<int>(star_masses.size());
     NUM_PLANETS = static_cast<int>(planet_masses.size());
-    NUM_BODIES = NUM_STARS + NUM_PLANETS;
+    NUM_MOONS = static_cast<int>(moon_masses.size());
+    NUM_BODIES = NUM_STARS + NUM_PLANETS + NUM_MOONS;
     if (NUM_STARS > MAX_STAR_LIGHTS)
         throw std::runtime_error("At most " + std::to_string(MAX_STAR_LIGHTS) +
                                  " stars can be used as shader light sources.");
 
-    masses = concat(star_masses, planet_masses);
-    densities = concat(star_densities, planet_densities);
+    masses = concat(concat(star_masses, planet_masses), moon_masses);
+    densities = concat(concat(star_densities, planet_densities), moon_densities);
     positions = concat(star_positions, planet_positions);
+    positions.resize(NUM_BODIES);
     velocities = concat(star_velocities, planet_velocities);
+    velocities.resize(NUM_BODIES);
+    initialize_moon_states(positions, velocities, masses);
 
     Vec3 momentum;
     double total_mass = 0.0;
@@ -642,7 +771,7 @@ static void combine_bodies() {
             star_names[star_indices[k]] = system_names[s] + " Star" + suffix;
         }
     }
-    body_names = concat(star_names, planet_names);
+    body_names = concat(concat(star_names, planet_names), moon_names);
 }
 
 // Spin periods and phases; star axes random, planet axes tilted up to 30 degrees from the orbit normal.
@@ -652,7 +781,10 @@ static void init_spin() {
         star_rotation_period_years.push_back(std::clamp(25.0 / std::sqrt(masses[i]), 5.0, 60.0) / DAYS_PER_YEAR);
     for (double hours : planet_rotation_period_hours)
         planet_rotation_period_years.push_back(hours / (24.0 * DAYS_PER_YEAR));
-    rotation_period_years = concat(star_rotation_period_years, planet_rotation_period_years);
+    for (double hours : moon_rotation_period_hours)
+        moon_rotation_period_years.push_back(hours / (24.0 * DAYS_PER_YEAR));
+    rotation_period_years =
+        concat(concat(star_rotation_period_years, planet_rotation_period_years), moon_rotation_period_years);
     for (int i = 0; i < NUM_BODIES; ++i) rotation_phases.push_back(rotation_rng.uniform(0.0, 2.0 * PI));
     rotation_axes.assign(NUM_BODIES, Vec3{});
 
@@ -685,6 +817,13 @@ static void init_spin() {
             rotation_axes[body_index] = std::cos(tilt) * orbit_normal + std::sin(tilt) * tilt_direction;
         }
     }
+    for (int i = 0; i < NUM_MOONS; ++i) {
+        int moon_body = NUM_STARS + NUM_PLANETS + i;
+        int parent_body = NUM_STARS + moon_parent_planet_indices[i];
+        Vec3 normal = cross(positions[moon_body] - positions[parent_body],
+                            velocities[moon_body] - velocities[parent_body]);
+        if (norm(normal) > 1e-12) rotation_axes[moon_body] = normal / norm(normal);
+    }
 }
 
 // Radii follow from mass and density. Display exaggeration keeps the spheres
@@ -698,8 +837,8 @@ static void init_radii_and_display() {
         volumes_km3[i] = (4.0 / 3.0) * PI * r_km * r_km * r_km;
     }
 
-    body_colors = concat(star_colors, planet_colors);
-    body_reference_pixel_sizes = concat(star_sizes, planet_sizes);
+    body_colors = concat(concat(star_colors, planet_colors), moon_colors);
+    body_reference_pixel_sizes = concat(concat(star_sizes, planet_sizes), moon_sizes);
     body_visual_exaggeration.resize(NUM_BODIES);
     for (int i = 0; i < NUM_BODIES; ++i)
         body_visual_exaggeration[i] = body_reference_pixel_sizes[i] * REFERENCE_CAMERA_DISTANCE_AU /
@@ -733,6 +872,7 @@ static void init_world() {
     MassState centre = centre_of_mass();
     Rng system_rng(20261109);
     for (size_t s = 1; s < system_names.size(); ++s) add_outer_system(system_names[s], centre, system_rng);
+    for (const MoonRow& moon : TRINARY_MOON_TABLE) append_moon_data(moon);
     combine_bodies();
     init_spin();
     init_radii_and_display();
@@ -949,10 +1089,16 @@ static Scenario build_scenario(const std::string& name) {
     Vec3s new_pos = stars.pos, new_vel = stars.vel;
     new_pos.insert(new_pos.end(), planet_pos.begin(), planet_pos.end());
     new_vel.insert(new_vel.end(), planet_vel.begin(), planet_vel.end());
-    for (size_t k = 0; k < TRINARY_BODIES.size(); ++k) {
-        s.pos[TRINARY_BODIES[k]] = new_pos[k];
-        s.vel[TRINARY_BODIES[k]] = new_vel[k];
+    for (size_t k = 0; k < TRINARY_STARS.size(); ++k) {
+        s.pos[TRINARY_STARS[k]] = new_pos[k];
+        s.vel[TRINARY_STARS[k]] = new_vel[k];
     }
+    for (size_t k = 0; k < TRINARY_PLANETS.size(); ++k) {
+        int body = NUM_STARS + TRINARY_PLANETS[k];
+        s.pos[body] = new_pos[TRINARY_STARS.size() + k];
+        s.vel[body] = new_vel[TRINARY_STARS.size() + k];
+    }
+    initialize_moon_states(s.pos, s.vel, s.mass);
 
     // Keep the trinary where it was in the galaxy, then zero total momentum again.
     Vec3 pos_shift = old_com_pos - weighted_average(s.pos, s.mass, TRINARY_BODIES);
@@ -1067,6 +1213,19 @@ static Vec3s apparent_positions() {
         out[b] = start + (history_at(high, b) - start) * fraction;
     }
     return out;
+}
+
+// Keep physically sized moon orbits separate from the enlarged display scale of the bodies.
+static Vec3 displayed_moon_position(int moon_index, const Vec3& moon_position, const Vec3& parent_position,
+                                    const Doubles& displayed_radii) {
+    int moon_body = NUM_STARS + NUM_PLANETS + moon_index;
+    int parent_body = NUM_STARS + moon_parent_planet_indices[moon_index];
+    Vec3 offset = moon_position - parent_position;
+    double distance = norm(offset);
+    double visible_orbit_radius = 2.5 * (displayed_radii[parent_body] + displayed_radii[moon_body]);
+    if (distance > 1e-12 && distance < visible_orbit_radius)
+        offset *= visible_orbit_radius / distance;
+    return parent_position + offset;
 }
 
 // ============================================================
@@ -1936,7 +2095,7 @@ static bool has_atmosphere(double seed, double is_gas) {
 
 static void init_atmospheres() {
     std::vector<float> data;  // per shell: body, is_gas, haze rgb
-    for (int i = NUM_STARS; i < NUM_BODIES; ++i) {
+    for (int i = NUM_STARS; i < NUM_STARS + NUM_PLANETS; ++i) {
         if (!has_atmosphere(body_seeds[i], body_is_gas[i])) continue;
         bool gas = body_is_gas[i] > 0.5;
         data.insert(data.end(), {static_cast<float>(i), static_cast<float>(body_is_gas[i]),
@@ -2078,7 +2237,15 @@ static void update_trails(const Vec3s& displayed_positions, const Doubles& displ
 
         Vec3s points;
         points.reserve(cut + 1);
-        for (int r = 0; r < cut; ++r) points.push_back(history_at(r, i));
+        bool is_moon = i >= NUM_STARS + NUM_PLANETS;
+        int moon_index = i - NUM_STARS - NUM_PLANETS;
+        int parent_body = is_moon ? NUM_STARS + moon_parent_planet_indices[moon_index] : -1;
+        for (int r = 0; r < cut; ++r) {
+            Vec3 point = history_at(r, i);
+            if (is_moon)
+                point = displayed_moon_position(moon_index, point, history_at(r, parent_body), displayed_radii);
+            points.push_back(point);
+        }
         points.push_back(displayed_positions[i]);
         points = smooth_trail_points(points);
         points = trim_trail_at_body(points, displayed_positions[i], displayed_radii[i]);
@@ -2812,7 +2979,8 @@ static void draw_panel_head() {
     ImGui::PushFont(ui_fonts["Bold"], TITLE_SIZE);
     ImGui::TextUnformatted(WINDOW_TITLE);
     ImGui::PopFont();
-    note(fmt("%d stars, %d planets, %d systems", NUM_STARS, NUM_PLANETS, static_cast<int>(system_names.size())));
+    note(fmt("%d stars, %d planets, %d systems", NUM_STARS, NUM_PLANETS,
+             static_cast<int>(system_names.size())));
     ImGui::Dummy(ImVec2(0, 8 * ui_scale));
 
     // Reset discards the run, so it sits apart from Pause and stays unfilled.
@@ -2908,8 +3076,15 @@ static void draw_ephemeris_table(int system_index) {
 static void draw_body_entry(int body_index) {
     heading(body_names[body_index]);
     swatch(body_colors[body_index]);
-    const char* kind = body_index < NUM_STARS ? "star" : "planet";
-    note(std::string(kind) + " in " + system_names[body_system[body_index]]);
+    if (body_index < NUM_STARS) {
+        note("star in " + system_names[body_system[body_index]]);
+    } else if (body_index < NUM_STARS + NUM_PLANETS) {
+        note("planet in " + system_names[body_system[body_index]]);
+    } else {
+        int moon_index = body_index - NUM_STARS - NUM_PLANETS;
+        int parent_body = NUM_STARS + moon_parent_planet_indices[moon_index];
+        note("moon of " + body_names[parent_body] + " in " + system_names[body_system[body_index]]);
+    }
 
     ImGuiTableFlags flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_BordersOuterH;
     if (ImGui::BeginTable("entry", 3, flags)) {
@@ -3031,7 +3206,7 @@ static void draw_view_tab() {
         form_row("Star size");
         float s = static_cast<float>(star_scale);
         if (ImGui::SliderFloat("##star_scale", &s, 0.25f, 4.0f, "×%.2f")) star_scale = s;
-        form_row("Planet size");
+        form_row("Planet/moon size");
         float p = static_cast<float>(planet_scale);
         if (ImGui::SliderFloat("##planet_scale", &p, 0.25f, 4.0f, "×%.2f")) planet_scale = p;
         ImGui::EndTable();
@@ -3296,6 +3471,12 @@ static std::pair<Vec3s, Doubles> displayed_state() {
         shown_radii[i] = collision_radii[i] * body_visual_exaggeration[i] * body_visual_scales[i];
     for (int i = 0; i < NUM_STARS; ++i) shown_radii[i] *= star_scale;
     for (int i = NUM_STARS; i < NUM_BODIES; ++i) shown_radii[i] *= planet_scale;
+    for (int i = 0; i < NUM_MOONS; ++i) {
+        int moon_body = NUM_STARS + NUM_PLANETS + i;
+        int parent_body = NUM_STARS + moon_parent_planet_indices[i];
+        shown_positions[moon_body] =
+            displayed_moon_position(i, shown_positions[moon_body], shown_positions[parent_body], shown_radii);
+    }
 
     int count = visible_body_count();
     Vec3s c(shown_positions.begin(), shown_positions.begin() + count);
@@ -3556,6 +3737,8 @@ static void init_simulation_state() {
     TRINARY_PLANETS = system_planet_indices[0];
     TRINARY_BODIES = TRINARY_STARS;
     for (int p : TRINARY_PLANETS) TRINARY_BODIES.push_back(NUM_STARS + p);
+    for (int i = 0; i < NUM_MOONS; ++i)
+        TRINARY_BODIES.push_back(NUM_STARS + NUM_PLANETS + i);
 
     SCENARIO_NAMES = {"Original (chaotic)"};
     for (const auto& b : SCENARIO_BUILDERS) SCENARIO_NAMES.push_back(b.name);
@@ -3577,6 +3760,10 @@ static void init_simulation_state() {
     for (size_t s = 0; s < system_star_indices.size(); ++s) {
         std::vector<int> members = system_star_indices[s];
         for (int p : system_planet_indices[s]) members.push_back(NUM_STARS + p);
+        if (s == 0) {
+            for (int i = 0; i < NUM_MOONS; ++i)
+                members.push_back(NUM_STARS + NUM_PLANETS + i);
+        }
         system_body_indices.push_back(members);
     }
     body_system.assign(NUM_BODIES, 0);
