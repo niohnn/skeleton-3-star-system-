@@ -2,13 +2,14 @@
 // glad must come first.
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
-#include <cstdio>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -54,7 +55,7 @@ static std::string fmt(const char* format, ...) {
     return buffer;
 }
 
-// ---------- random numbers (stand-in for numpy's Generator) ----------
+// ---------- seeded random numbers ----------
 
 class Rng {
   public:
@@ -80,7 +81,7 @@ class Rng {
     std::mt19937_64 gen_;
 };
 
-// ---------- 4x4 matrices (row-major, as in the numpy code) ----------
+// ---------- 4x4 matrices (row-major) ----------
 
 struct Mat4 {
     double m[4][4] = {};
@@ -326,7 +327,7 @@ struct PlanetRow {
 };
 // name, type, rotation period (h), mass, density, orbit radius, colour, reference pixel size
 static const std::vector<PlanetRow> TRINARY_PLANET_TABLE = {
-   {"Rock 1", "rocky", 24.0, 1.0e-6, 5.5, 0.36, {0.75, 0.67, 0.57}, 5.0},
+    {"Rock 1", "rocky", 24.0, 1.0e-6, 5.5, 0.36, {0.75, 0.67, 0.57}, 5.0},
     {"Rock 2", "rocky", 36.0, 2.0e-6, 5.2, 0.54, {0.75, 0.35, 0.20}, 5.0},
     {"Rock 3", "rocky", 23.93, 3.0e-6, 4.5, 0.75, {0.80, 0.72, 0.48}, 6.0},
     {"Rock 4", "rocky", 24.62, 2.5e-6, 5.0, 1.02, {0.55, 0.52, 0.48}, 6.0},
@@ -419,18 +420,23 @@ static Vec3 weighted_average(const Vec3s& values, const Doubles& weights, const 
 
 static void update_body_physics(int body_index = -1);
 
-static void init_world() {
-    // ---- central trinary ----
-    for (const auto& row : TRINARY_STAR_TABLE) {
-        star_masses.push_back(row.mass);
-        star_densities.push_back(row.density);
-        star_positions.push_back(row.position);
-        star_velocities.push_back(row.velocity);
-        star_colors.push_back(row.color);
-        star_sizes.push_back(row.size);
-    }
+static void add_star(double mass, double density, const Vec3& position, const Vec3& velocity,
+                     const Rgb& color, double size) {
+    star_masses.push_back(mass);
+    star_densities.push_back(density);
+    star_positions.push_back(position);
+    star_velocities.push_back(velocity);
+    star_colors.push_back(color);
+    star_sizes.push_back(size);
+}
 
-   
+static double main_sequence_density(double mass) { return 1.41 * std::pow(mass, -1.4); }
+
+// The central trinary: stars from the table, planets on circular orbits around star 0.
+static void add_trinary() {
+    for (const auto& row : TRINARY_STAR_TABLE)
+        add_star(row.mass, row.density, row.position, row.velocity, row.color, row.size);
+
     for (const auto& row : TRINARY_PLANET_TABLE) {
         planet_names.push_back(row.name);
         planet_types.push_back(row.type);
@@ -449,179 +455,165 @@ static void init_world() {
         planet_velocities.push_back(star_velocities[0] + trinary_orbit_velocities[i]);
     }
 
-    // ============================================================
-    // OUTER STAR SYSTEMS
-    // Random single stars with planets on circular orbits around the trinary's
-    // centre of mass, plus one distant binary ("The Major Leagues").
-    // ============================================================
-    for (int i = 0; i < static_cast<int>(star_masses.size()); ++i)
-        system_star_indices.push_back({});
-    system_star_indices.clear();
-    system_planet_indices.clear();
-    {
-        std::vector<int> s, p;
-        for (int i = 0; i < static_cast<int>(star_masses.size()); ++i) s.push_back(i);
-        for (int i = 0; i < static_cast<int>(planet_masses.size()); ++i) p.push_back(i);
-        system_star_indices.push_back(s);
-        system_planet_indices.push_back(p);
-    }
+    std::vector<int> stars(star_masses.size()), planets(planet_masses.size());
+    std::iota(stars.begin(), stars.end(), 0);
+    std::iota(planets.begin(), planets.end(), 0);
+    system_star_indices.push_back(stars);
+    system_planet_indices.push_back(planets);
+}
 
-    double central_mass = 0.0;
-    Vec3 central_position, central_velocity;
-    {
-        Doubles base_masses = star_masses;
-        base_masses.insert(base_masses.end(), planet_masses.begin(), planet_masses.end());
-        Vec3s base_positions = star_positions, base_velocities = star_velocities;
-        base_positions.insert(base_positions.end(), planet_positions.begin(), planet_positions.end());
-        base_velocities.insert(base_velocities.end(), planet_velocities.begin(), planet_velocities.end());
-        for (size_t i = 0; i < base_masses.size(); ++i) {
-            central_mass += base_masses[i];
-            central_position += base_masses[i] * base_positions[i];
-            central_velocity += base_masses[i] * base_velocities[i];
+struct MassState {
+    double mass = 0.0;
+    Vec3 position, velocity;
+};
+
+// Total mass, centre of mass and its velocity of all stars and planets added so far.
+static MassState centre_of_mass() {
+    MassState c;
+    auto add = [&c](const Doubles& m, const Vec3s& p, const Vec3s& v) {
+        for (size_t i = 0; i < m.size(); ++i) {
+            c.mass += m[i];
+            c.position += m[i] * p[i];
+            c.velocity += m[i] * v[i];
         }
-        central_position /= central_mass;
-        central_velocity /= central_mass;
-    }
+    };
+    add(star_masses, star_positions, star_velocities);
+    add(planet_masses, planet_positions, planet_velocities);
+    c.position /= c.mass;
+    c.velocity /= c.mass;
+    return c;
+}
 
-    const std::vector<Rgb> rocky_colors = {
+// Planets on circular orbits (random planes) around a system's centre.
+static void add_system_planets(const std::string& system_name, const Doubles& orbit_radii,
+                               const Vec3& system_position, const Vec3& system_velocity,
+                               double central_mass, Rng& rng) {
+    static const std::vector<Rgb> rocky_colors = {
         {0.62, 0.48, 0.38}, {0.72, 0.34, 0.22}, {0.76, 0.68, 0.50}, {0.48, 0.52, 0.55}};
-    const std::vector<Rgb> gas_colors = {
+    static const std::vector<Rgb> gas_colors = {
         {0.78, 0.56, 0.36}, {0.67, 0.72, 0.78}, {0.82, 0.72, 0.54}, {0.57, 0.64, 0.72}};
 
-    Rng system_rng(20261109);
+    std::vector<int> this_system_planets;
+    for (size_t k = 0; k < orbit_radii.size(); ++k) {
+        double orbit_radius = orbit_radii[k];
+        this_system_planets.push_back(static_cast<int>(planet_masses.size()));
 
-    for (size_t system_index = 1; system_index < system_names.size(); ++system_index) {
-        const std::string& system_name = system_names[system_index];
-        Vec3 direction = system_rng.normal3();
-        direction /= norm(direction);
+        bool is_gas = rng.random() < 0.35;
+        planet_types.push_back(is_gas ? "gas" : "rocky");
+        planet_names.push_back(system_name + " " + std::to_string(k + 1));
 
-        Vec3 reference{0.0, 1.0, 0.0};
-        Vec3 tangent = cross(direction, reference);
-        if (norm(tangent) < 1e-8) {
-            reference = {1.0, 0.0, 0.0};
-            tangent = cross(direction, reference);
-        }
-        tangent /= norm(tangent);
-
-        bool is_major_leagues = system_name == "The Major Leagues";
-
-        double distance = is_major_leagues ? 400.0 : system_rng.uniform(25.0, 200.0);
-        Vec3 system_position = central_position + direction * distance;
-        Vec3 system_velocity = central_velocity + tangent * std::sqrt(G * central_mass / distance);
-
-        double star_mass = is_major_leagues
-                               ? 2.0
-                               : std::exp(system_rng.uniform(std::log(0.2), std::log(1.4)));
-        double companion_mass = is_major_leagues ? 1.6 : 0.0;
-        double planet_central_mass = star_mass + companion_mass;
-
-        int first_star_index = static_cast<int>(star_masses.size());
-
-        Vec3 primary_position, primary_velocity;
-        double binary_separation = 0.50, relative_speed = 0.0;
-        Vec3 binary_normal;
-        if (is_major_leagues) {
-            binary_normal = cross(direction, tangent);
-            binary_normal /= norm(binary_normal);
-            relative_speed = std::sqrt(G * planet_central_mass / binary_separation);
-
-            primary_position =
-                system_position - (companion_mass / planet_central_mass) * binary_separation * tangent;
-            primary_velocity =
-                system_velocity - (companion_mass / planet_central_mass) * relative_speed * binary_normal;
+        if (is_gas) {
+            planet_masses.push_back(rng.uniform(2e-5, 5e-4));
+            planet_densities.push_back(rng.uniform(0.4, 1.8));
+            planet_colors.push_back(gas_colors[rng.integers(0, static_cast<int>(gas_colors.size()))]);
+            planet_sizes.push_back(rng.uniform(8.0, 14.0));
+            planet_rotation_period_hours.push_back(10.5);
         } else {
-            primary_position = system_position;
-            primary_velocity = system_velocity;
+            planet_masses.push_back(rng.uniform(1e-6, 2e-5));
+            planet_densities.push_back(rng.uniform(3.0, 7.0));
+            planet_colors.push_back(rocky_colors[rng.integers(0, static_cast<int>(rocky_colors.size()))]);
+            planet_sizes.push_back(rng.uniform(5.0, 9.0));
+            planet_rotation_period_hours.push_back(24.0);
         }
 
-        star_masses.push_back(star_mass);
-        star_densities.push_back(1.41 * std::pow(star_mass, -1.4));
-        star_positions.push_back(primary_position);
-        star_velocities.push_back(primary_velocity);
-        star_colors.push_back(main_sequence_color(star_mass));
-        star_sizes.push_back(is_major_leagues ? 125.0
-                                              : std::clamp(55.0 * std::pow(star_mass, 0.8), 22.0, 62.0));
+        planet_orbit_radii.push_back(orbit_radius);
 
-        int planet_count;
-        double inner_radius, outer_radius;
-        if (is_major_leagues) {
-            star_masses.push_back(companion_mass);
-            star_densities.push_back(1.41 * std::pow(companion_mass, -1.4));
-            star_positions.push_back(system_position +
-                                     (star_mass / planet_central_mass) * binary_separation * tangent);
-            star_velocities.push_back(system_velocity +
-                                      (star_mass / planet_central_mass) * relative_speed * binary_normal);
-            star_colors.push_back({1.0, 0.66, 0.38});
-            star_sizes.push_back(115.0);
-            system_star_indices.push_back({first_star_index, first_star_index + 1});
-            planet_count = 7;
-            inner_radius = 0.55;
-            outer_radius = 4.0;
-        } else {
-            system_star_indices.push_back({first_star_index});
-            planet_count = system_rng.integers(2, 9);
-            inner_radius = system_rng.uniform(0.08, 0.18);
-            outer_radius = system_rng.uniform(0.8, 3.0);
-        }
+        double angle = rng.uniform(0.0, 2.0 * PI);
+        Vec3 normal = rng.normal3();
+        normal /= norm(normal);
 
-        // geomspace(inner, outer, planet_count), then jitter and sort
-        Doubles orbit_radii(planet_count);
-        for (int k = 0; k < planet_count; ++k) {
-            double t = planet_count == 1 ? 0.0 : static_cast<double>(k) / (planet_count - 1);
-            orbit_radii[k] = inner_radius * std::pow(outer_radius / inner_radius, t);
-        }
-        for (double& r : orbit_radii) r *= system_rng.uniform(0.92, 1.08);
+        Vec3 axis_u = cross(normal, Vec3{0.0, 1.0, 0.0});
+        if (norm(axis_u) < 1e-8) axis_u = cross(normal, Vec3{1.0, 0.0, 0.0});
+        axis_u /= norm(axis_u);
+        Vec3 axis_v = cross(normal, axis_u);
 
-        for (double& r : orbit_radii) r *= 3.0;
+        Vec3 radial = std::cos(angle) * axis_u + std::sin(angle) * axis_v;
+        Vec3 orbital_tangent = -std::sin(angle) * axis_u + std::cos(angle) * axis_v;
 
-        std::sort(orbit_radii.begin(), orbit_radii.end());
+        planet_positions.push_back(system_position + orbit_radius * radial);
+        planet_velocities.push_back(system_velocity +
+                                    std::sqrt(G * central_mass / orbit_radius) * orbital_tangent);
+    }
+    system_planet_indices.push_back(this_system_planets);
+}
 
-        std::vector<int> this_system_planets;
+// A random single star with planets on a circular orbit around the trinary's centre of mass,
+// or, for "The Major Leagues", a distant binary. The rng calls keep their order.
+static void add_outer_system(const std::string& system_name, const MassState& centre, Rng& rng) {
+    Vec3 direction = rng.normal3();
+    direction /= norm(direction);
 
-        for (int planet_number = 1; planet_number <= planet_count; ++planet_number) {
-            double orbit_radius = orbit_radii[planet_number - 1];
-            this_system_planets.push_back(static_cast<int>(planet_masses.size()));
+    Vec3 reference{0.0, 1.0, 0.0};
+    Vec3 tangent = cross(direction, reference);
+    if (norm(tangent) < 1e-8) {
+        reference = {1.0, 0.0, 0.0};
+        tangent = cross(direction, reference);
+    }
+    tangent /= norm(tangent);
 
-            bool is_gas = system_rng.random() < 0.35;
-            planet_types.push_back(is_gas ? "gas" : "rocky");
-            planet_names.push_back(system_name + " " + std::to_string(planet_number));
+    bool is_major_leagues = system_name == "The Major Leagues";
 
-            if (is_gas) {
-                planet_masses.push_back(system_rng.uniform(2e-5, 5e-4));
-                planet_densities.push_back(system_rng.uniform(0.4, 1.8));
-                planet_colors.push_back(gas_colors[system_rng.integers(0, static_cast<int>(gas_colors.size()))]);
-                planet_sizes.push_back(system_rng.uniform(8.0, 14.0));
-                planet_rotation_period_hours.push_back(10.5);
-            } else {
-                planet_masses.push_back(system_rng.uniform(1e-6, 2e-5));
-                planet_densities.push_back(system_rng.uniform(3.0, 7.0));
-                planet_colors.push_back(rocky_colors[system_rng.integers(0, static_cast<int>(rocky_colors.size()))]);
-                planet_sizes.push_back(system_rng.uniform(5.0, 9.0));
-                planet_rotation_period_hours.push_back(24.0);
-            }
+    double distance = is_major_leagues ? 400.0 : rng.uniform(25.0, 200.0);
+    Vec3 system_position = centre.position + direction * distance;
+    Vec3 system_velocity = centre.velocity + tangent * std::sqrt(G * centre.mass / distance);
 
-            planet_orbit_radii.push_back(orbit_radius);
+    double star_mass =
+        is_major_leagues ? 2.0 : std::exp(rng.uniform(std::log(0.2), std::log(1.4)));
+    double companion_mass = is_major_leagues ? 1.6 : 0.0;
+    double planet_central_mass = star_mass + companion_mass;
 
-            double angle = system_rng.uniform(0.0, 2.0 * PI);
-            Vec3 normal = system_rng.normal3();
-            normal /= norm(normal);
+    int first_star_index = static_cast<int>(star_masses.size());
+    int planet_count;
+    double inner_radius, outer_radius;
+    if (is_major_leagues) {
+        double binary_separation = 0.50;
+        Vec3 binary_normal = cross(direction, tangent);
+        binary_normal /= norm(binary_normal);
+        double relative_speed = std::sqrt(G * planet_central_mass / binary_separation);
 
-            Vec3 axis_u = cross(normal, Vec3{0.0, 1.0, 0.0});
-            if (norm(axis_u) < 1e-8) axis_u = cross(normal, Vec3{1.0, 0.0, 0.0});
-            axis_u /= norm(axis_u);
-            Vec3 axis_v = cross(normal, axis_u);
-
-            Vec3 radial = std::cos(angle) * axis_u + std::sin(angle) * axis_v;
-            Vec3 orbital_tangent = -std::sin(angle) * axis_u + std::cos(angle) * axis_v;
-
-            planet_positions.push_back(system_position + orbit_radius * radial);
-            planet_velocities.push_back(system_velocity +
-                                        std::sqrt(G * planet_central_mass / orbit_radius) * orbital_tangent);
-        }
-
-        system_planet_indices.push_back(this_system_planets);
+        add_star(star_mass, main_sequence_density(star_mass),
+                 system_position - (companion_mass / planet_central_mass) * binary_separation * tangent,
+                 system_velocity - (companion_mass / planet_central_mass) * relative_speed * binary_normal,
+                 main_sequence_color(star_mass), 125.0);
+        add_star(companion_mass, main_sequence_density(companion_mass),
+                 system_position + (star_mass / planet_central_mass) * binary_separation * tangent,
+                 system_velocity + (star_mass / planet_central_mass) * relative_speed * binary_normal,
+                 {1.0, 0.66, 0.38}, 115.0);
+        system_star_indices.push_back({first_star_index, first_star_index + 1});
+        planet_count = 7;
+        inner_radius = 0.55;
+        outer_radius = 4.0;
+    } else {
+        add_star(star_mass, main_sequence_density(star_mass), system_position, system_velocity,
+                 main_sequence_color(star_mass), std::clamp(55.0 * std::pow(star_mass, 0.8), 22.0, 62.0));
+        system_star_indices.push_back({first_star_index});
+        planet_count = rng.integers(2, 9);
+        inner_radius = rng.uniform(0.08, 0.18);
+        outer_radius = rng.uniform(0.8, 3.0);
     }
 
+    // geomspace(inner, outer, planet_count), jittered, widened 3x, sorted
+    Doubles orbit_radii(planet_count);
+    for (int k = 0; k < planet_count; ++k) {
+        double t = planet_count == 1 ? 0.0 : static_cast<double>(k) / (planet_count - 1);
+        orbit_radii[k] = inner_radius * std::pow(outer_radius / inner_radius, t);
+    }
+    for (double& r : orbit_radii) r *= rng.uniform(0.92, 1.08);
+    for (double& r : orbit_radii) r *= 3.0;
+    std::sort(orbit_radii.begin(), orbit_radii.end());
+
+    add_system_planets(system_name, orbit_radii, system_position, system_velocity,
+                       planet_central_mass, rng);
+}
+
+template <class T>
+static std::vector<T> concat(std::vector<T> a, const std::vector<T>& b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+
+// Stars first, then planets, in one gravitational system with zero total momentum.
+static void combine_bodies() {
     NUM_STARS = static_cast<int>(star_masses.size());
     NUM_PLANETS = static_cast<int>(planet_masses.size());
     NUM_BODIES = NUM_STARS + NUM_PLANETS;
@@ -629,24 +621,18 @@ static void init_world() {
         throw std::runtime_error("At most " + std::to_string(MAX_STAR_LIGHTS) +
                                  " stars can be used as shader light sources.");
 
-    // Stars first, then planets, in one gravitational system with zero total momentum.
-    masses = star_masses;
-    masses.insert(masses.end(), planet_masses.begin(), planet_masses.end());
-    densities = star_densities;
-    densities.insert(densities.end(), planet_densities.begin(), planet_densities.end());
-    positions = star_positions;
-    positions.insert(positions.end(), planet_positions.begin(), planet_positions.end());
-    velocities = star_velocities;
-    velocities.insert(velocities.end(), planet_velocities.begin(), planet_velocities.end());
-    {
-        Vec3 momentum;
-        double total_mass = 0.0;
-        for (int i = 0; i < NUM_BODIES; ++i) {
-            momentum += masses[i] * velocities[i];
-            total_mass += masses[i];
-        }
-        for (auto& v : velocities) v -= momentum / total_mass;
+    masses = concat(star_masses, planet_masses);
+    densities = concat(star_densities, planet_densities);
+    positions = concat(star_positions, planet_positions);
+    velocities = concat(star_velocities, planet_velocities);
+
+    Vec3 momentum;
+    double total_mass = 0.0;
+    for (int i = 0; i < NUM_BODIES; ++i) {
+        momentum += masses[i] * velocities[i];
+        total_mass += masses[i];
     }
+    for (auto& v : velocities) v -= momentum / total_mass;
 
     star_names.assign(NUM_STARS, "");
     for (size_t s = 0; s < system_names.size(); ++s) {
@@ -656,20 +642,17 @@ static void init_world() {
             star_names[star_indices[k]] = system_names[s] + " Star" + suffix;
         }
     }
-    body_names = star_names;
-    body_names.insert(body_names.end(), planet_names.begin(), planet_names.end());
+    body_names = concat(star_names, planet_names);
+}
 
-    // ============================================================
-    // SPIN
-    // ============================================================
+// Spin periods and phases; star axes random, planet axes tilted up to 30 degrees from the orbit normal.
+static void init_spin() {
     Rng rotation_rng(20261119);
     for (int i = 0; i < NUM_STARS; ++i)
         star_rotation_period_years.push_back(std::clamp(25.0 / std::sqrt(masses[i]), 5.0, 60.0) / DAYS_PER_YEAR);
     for (double hours : planet_rotation_period_hours)
         planet_rotation_period_years.push_back(hours / (24.0 * DAYS_PER_YEAR));
-    rotation_period_years = star_rotation_period_years;
-    rotation_period_years.insert(rotation_period_years.end(), planet_rotation_period_years.begin(),
-                                 planet_rotation_period_years.end());
+    rotation_period_years = concat(star_rotation_period_years, planet_rotation_period_years);
     for (int i = 0; i < NUM_BODIES; ++i) rotation_phases.push_back(rotation_rng.uniform(0.0, 2.0 * PI));
     rotation_axes.assign(NUM_BODIES, Vec3{});
 
@@ -678,7 +661,6 @@ static void init_world() {
         rotation_axes[star_index] = axis / norm(axis);
     }
 
-    // Planet spin axes: tilted up to 30 degrees from the orbit normal.
     for (size_t system_index = 0; system_index < system_planet_indices.size(); ++system_index) {
         const auto& star_indices = system_star_indices[system_index];
         Vec3 system_center = weighted_average(positions, masses, star_indices);
@@ -703,12 +685,11 @@ static void init_world() {
             rotation_axes[body_index] = std::cos(tilt) * orbit_normal + std::sin(tilt) * tilt_direction;
         }
     }
+}
 
-    // ============================================================
-    // PHYSICAL RADII AND DISPLAY SETTINGS
-    // Radii follow from mass and density. Display exaggeration keeps the spheres
-    // visible at astronomical scales; physics always uses collision_radii.
-    // ============================================================
+// Radii follow from mass and density. Display exaggeration keeps the spheres
+// visible at astronomical scales; physics always uses collision_radii.
+static void init_radii_and_display() {
     collision_radii.resize(NUM_BODIES);
     volumes_km3.resize(NUM_BODIES);
     for (int i = 0; i < NUM_BODIES; ++i) {
@@ -717,10 +698,8 @@ static void init_world() {
         volumes_km3[i] = (4.0 / 3.0) * PI * r_km * r_km * r_km;
     }
 
-    body_colors = star_colors;
-    body_colors.insert(body_colors.end(), planet_colors.begin(), planet_colors.end());
-    body_reference_pixel_sizes = star_sizes;
-    body_reference_pixel_sizes.insert(body_reference_pixel_sizes.end(), planet_sizes.begin(), planet_sizes.end());
+    body_colors = concat(star_colors, planet_colors);
+    body_reference_pixel_sizes = concat(star_sizes, planet_sizes);
     body_visual_exaggeration.resize(NUM_BODIES);
     for (int i = 0; i < NUM_BODIES; ++i)
         body_visual_exaggeration[i] = body_reference_pixel_sizes[i] * REFERENCE_CAMERA_DISTANCE_AU /
@@ -737,7 +716,7 @@ static void init_world() {
     body_oblateness.assign(NUM_BODIES, 0.0);
     body_roughness.assign(NUM_BODIES, 0.0);
 
-    for (int planet_index = 0; planet_index < static_cast<int>(planet_types.size()); ++planet_index) {
+    for (int planet_index = 0; planet_index < NUM_PLANETS; ++planet_index) {
         int body_index = NUM_STARS + planet_index;
         if (planet_types[planet_index] == "gas") {
             // Faster spin -> flatter planet.
@@ -747,6 +726,16 @@ static void init_world() {
             body_roughness[body_index] = shape_rng.uniform(0.03, 0.10);
         }
     }
+}
+
+static void init_world() {
+    add_trinary();
+    MassState centre = centre_of_mass();
+    Rng system_rng(20261109);
+    for (size_t s = 1; s < system_names.size(); ++s) add_outer_system(system_names[s], centre, system_rng);
+    combine_bodies();
+    init_spin();
+    init_radii_and_display();
 
     initial_positions = positions;
     initial_velocities = velocities;
@@ -3549,13 +3538,16 @@ static void release_gl_resources() {
 // MAIN
 // ============================================================
 
-int main() {
+// Four threads by default (more did not pay off); OMP_NUM_THREADS overrides.
+static void configure_threads() {
 #ifdef _OPENMP
-    omp_set_num_threads(4);  // limit OpenMP to 4 threads; change the number to taste
+    if (!std::getenv("OMP_NUM_THREADS")) omp_set_num_threads(4);
     std::printf("OpenMP threads: %d\n", omp_get_max_threads());
 #endif
-    // ---- world ----
-    init_world();
+}
+
+// History buffers, scenarios, menus and system membership, all derived from the world.
+static void init_simulation_state() {
     history_times.assign(HISTORY_CAPACITY, 0.0);
     history_positions.assign(static_cast<size_t>(HISTORY_CAPACITY) * NUM_BODIES, Vec3{});
     reset_history();
@@ -3582,7 +3574,6 @@ int main() {
     camera_body_positions = positions;
     camera_body_radii = collision_radii;
 
-    for (const auto& stars : system_star_indices) (void)stars;
     for (size_t s = 0; s < system_star_indices.size(); ++s) {
         std::vector<int> members = system_star_indices[s];
         for (int p : system_planet_indices[s]) members.push_back(NUM_STARS + p);
@@ -3591,37 +3582,45 @@ int main() {
     body_system.assign(NUM_BODIES, 0);
     for (size_t s = 0; s < system_body_indices.size(); ++s)
         for (int m : system_body_indices[s]) body_system[m] = static_cast<int>(s);
+}
 
-    // ---- OpenGL initialization ----
+// GLFW window with an OpenGL 3.3 core context, functions loaded by glad, input callbacks set.
+static void open_window() {
 #ifdef __linux__
     glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_X11);
 #endif
-
-    if (!glfwInit()) {
-    throw std::runtime_error("Could not initialize GLFW.");
-    }
+    if (!glfwInit()) throw std::runtime_error("Could not initialize GLFW.");
 
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     glfwWindowHint(GLFW_SAMPLES, 0);
-
 #ifdef __APPLE__
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
 #endif
 
     window = glfwCreateWindow(WIDTH, HEIGHT, WINDOW_TITLE, nullptr, nullptr);
     if (!window) {
-      glfwTerminate();
-      throw std::runtime_error("Could not create OpenGL window.");
-}
+        glfwTerminate();
+        throw std::runtime_error("Could not create OpenGL window.");
+    }
 
     // The context must be current before glad loads the OpenGL functions.
     glfwMakeContextCurrent(window);
     glfwSwapInterval(0);
     if (!gladLoadGL(glfwGetProcAddress)) throw std::runtime_error("Could not load OpenGL 3.3 functions.");
     std::printf("OpenGL version: %s\n", reinterpret_cast<const char*>(glGetString(GL_VERSION)));
+    std::printf("OpenGL renderer: %s\n", reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
 
+    glfwSetMouseButtonCallback(window, mouse_button_callback);
+    glfwSetCursorPosCallback(window, cursor_position_callback);
+    glfwSetScrollCallback(window, scroll_callback);
+    glfwSetWindowFocusCallback(window, window_focus_callback);
+    glfwSetCursorEnterCallback(window, cursor_enter_callback);
+    glfwSetKeyCallback(window, key_callback);
+}
+
+static void init_programs() {
     glGetError();
     glEnable(GL_PROGRAM_POINT_SIZE);
     glEnable(GL_DEPTH_TEST);
@@ -3641,7 +3640,10 @@ int main() {
     glGenVertexArrays(1, &nebula_vao);
     set_int(label_program, "label_texture", 0);
     glGenVertexArrays(1, &label_vao);
+}
 
+// Linear body colours and albedos, and the per-frame light buffers.
+static void init_light_data() {
     body_color_array.clear();
     for (const auto& c : body_colors)
         for (double v : c) body_color_array.push_back(static_cast<float>(v));
@@ -3661,30 +3663,22 @@ int main() {
     light_table_texture = make_texture(LIGHT_TABLE_WIDTH, NUM_BODIES, GL_RGBA32F, GL_RGBA, GL_NEAREST);
     set_int(body_program, "light_table", LIGHT_TABLE_UNIT);
     set_int(body_program, "first_body", NUM_STARS);
-    init_post_processing();
-    init_atmospheres();
+}
 
-    // Tags are rasterised in framebuffer pixels, so scale them by the display's content scale.
-    {
-        float sx, sy;
-        glfwGetWindowContentScale(window, &sx, &sy);
-        label_scale = std::max(sx, 1.0f);
-        std::vector<unsigned char> font_data;
-        {
-            std::string raw = read_text(FONT_DIR / "Chivo-SemiBold.ttf");
-            font_data.assign(raw.begin(), raw.end());
-        }
-        for (const auto& name : system_names)
-            system_label_textures.push_back(
-                make_label_texture(upper(name), font_data, std::nearbyint(13 * label_scale)));
-    }
+// Tags are rasterised in framebuffer pixels, so scale them by the display's content scale.
+static void init_system_labels() {
+    float sx, sy;
+    glfwGetWindowContentScale(window, &sx, &sy);
+    label_scale = std::max(sx, 1.0f);
+    std::string raw = read_text(FONT_DIR / "Chivo-SemiBold.ttf");
+    std::vector<unsigned char> font_data(raw.begin(), raw.end());
+    for (const auto& name : system_names)
+        system_label_textures.push_back(
+            make_label_texture(upper(name), font_data, std::nearbyint(13 * label_scale)));
+}
 
-    std::printf("OpenGL renderer: %s\n", reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
-    std::printf("Bodies: %d stars, %d planets in %d systems\n", NUM_STARS, NUM_PLANETS,
-                static_cast<int>(system_names.size()));
-    std::printf("Drag mouse to rotate; scroll to zoom; Esc twice to exit.\n");
-
-    // Body mesh
+// Shared sphere mesh, the per-body instance buffer, and the body, star, glare and corona VAOs.
+static void init_body_meshes() {
     std::vector<float> sphere_vertices;
     create_sphere_mesh(sphere_vertices, sphere_indices);
     glGenBuffers(1, &sphere_buffer);
@@ -3719,76 +3713,97 @@ int main() {
     glBindVertexArray(star_vao);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sphere_index_buffer);
     init_glare_and_corona(body_instance_attribs);
+}
 
-    // Trajectories
+static void init_gpu_resources() {
+    init_programs();
+    init_light_data();
+    init_post_processing();
+    init_atmospheres();
+    init_system_labels();
+    std::printf("Bodies: %d stars, %d planets in %d systems\n", NUM_STARS, NUM_PLANETS,
+                static_cast<int>(system_names.size()));
+    std::printf("Drag mouse to rotate; scroll to zoom; Esc twice to exit.\n");
+    init_body_meshes();
+
     trail_vaos.assign(NUM_BODIES, 0);
     trail_buffers.assign(NUM_BODIES, 0);
     trail_vertex_counts.assign(NUM_BODIES, 0);
     MAX_TRAIL_VERTICES = 2 * HISTORY_CAPACITY + 1;
+}
 
-    glfwSetMouseButtonCallback(window, mouse_button_callback);
-    glfwSetCursorPosCallback(window, cursor_position_callback);
-    glfwSetScrollCallback(window, scroll_callback);
-    glfwSetWindowFocusCallback(window, window_focus_callback);
-    glfwSetCursorEnterCallback(window, cursor_enter_callback);
-    glfwSetKeyCallback(window, key_callback);
+// One frame: UI, physics steps, displayed state, camera, scene, UI on top.
+static void run_frame(double current_time, double delta_time) {
+    expire_escape_hint(current_time);
 
-    // ============================================================
-    // MAIN LOOP
-    // ============================================================
+    auto [scene_width, window_height] = ui_layout();
+    begin_ui_frame();
+    build_ui(scene_width, window_height);
 
-    setup_ui();
+    int steps = advance_simulation();
+    update_diagnostics();
+
+    auto [shown_positions, shown_radii] = displayed_state();
+    camera_body_positions = shown_positions;
+    camera_body_radii = shown_radii;
+    refresh_trails(shown_positions, shown_radii, steps, delta_time);
+    write_body_instances(shown_positions, shown_radii);
+
+    update_camera(delta_time);
+    update_follow_camera();
+    constrain_camera_to_bodies(shown_positions, shown_radii);
+
+    // The scene fills the window left of the panel, in framebuffer pixels.
+    int fb_w, fb_h, win_w, win_h;
+    glfwGetFramebufferSize(window, &fb_w, &fb_h);
+    glfwGetWindowSize(window, &win_w, &win_h);
+    int width = std::max(fb_w, 1), height = std::max(fb_h, 1);
+    double pixels_per_point = static_cast<double>(width) / std::max(win_w, 1);
+    int scene_pixels = std::max(1, std::min(width, static_cast<int>(std::nearbyint(scene_width * pixels_per_point))));
+    CameraMatrices cam = camera_matrices(shown_positions, shown_radii, static_cast<double>(scene_pixels) / height);
+    draw_scene(cam.projection, cam.view, cam.far_plane, scene_pixels, height, current_time, delta_time);
+    if (ui_mode != UiMode::None) draw_selection_marker(cam.projection, cam.view, scene_width, window_height);
+    end_ui_frame();
+    if (capture_requested) save_capture(width, height);
+    glfwSwapBuffers(window);
+}
+
+static void run_main_loop() {
     double last_frame_time = glfwGetTime();
-
-    try {
-        while (!glfwWindowShouldClose(window)) {
-            glfwPollEvents();
-            double current_time = glfwGetTime();
-            double delta_time = std::max(current_time - last_frame_time, 1e-6);
-            last_frame_time = current_time;
-            expire_escape_hint(current_time);
-
-            auto [scene_width, window_height] = ui_layout();
-            begin_ui_frame();
-            build_ui(scene_width, window_height);
-
-            int steps = advance_simulation();
-            update_diagnostics();
-
-            auto [shown_positions, shown_radii] = displayed_state();
-            camera_body_positions = shown_positions;
-            camera_body_radii = shown_radii;
-            refresh_trails(shown_positions, shown_radii, steps, delta_time);
-            write_body_instances(shown_positions, shown_radii);
-
-            update_camera(delta_time);
-            update_follow_camera();
-            constrain_camera_to_bodies(shown_positions, shown_radii);
-
-            // The scene fills the window left of the panel, in framebuffer pixels.
-            int fb_w, fb_h, win_w, win_h;
-            glfwGetFramebufferSize(window, &fb_w, &fb_h);
-            glfwGetWindowSize(window, &win_w, &win_h);
-            int width = std::max(fb_w, 1), height = std::max(fb_h, 1);
-            double pixels_per_point = static_cast<double>(width) / std::max(win_w, 1);
-            int scene_pixels = std::max(1, std::min(width, static_cast<int>(std::nearbyint(scene_width * pixels_per_point))));
-            CameraMatrices cam = camera_matrices(shown_positions, shown_radii, static_cast<double>(scene_pixels) / height);
-            draw_scene(cam.projection, cam.view, cam.far_plane, scene_pixels, height, current_time, delta_time);
-            if (ui_mode != UiMode::None) draw_selection_marker(cam.projection, cam.view, scene_width, window_height);
-            end_ui_frame();
-            if (capture_requested) save_capture(width, height);
-            glfwSwapBuffers(window);
-        }
-    } catch (...) {
-        shutdown_ui();
-        release_gl_resources();
-        glfwDestroyWindow(window);
-        glfwTerminate();
-        throw;
+    while (!glfwWindowShouldClose(window)) {
+        glfwPollEvents();
+        double current_time = glfwGetTime();
+        double delta_time = std::max(current_time - last_frame_time, 1e-6);
+        last_frame_time = current_time;
+        run_frame(current_time, delta_time);
     }
+}
+
+static void shut_down() {
     shutdown_ui();
     release_gl_resources();
     glfwDestroyWindow(window);
     glfwTerminate();
-    return 0;
+}
+
+int main() {
+    try {
+        configure_threads();
+        init_world();
+        init_simulation_state();
+        open_window();
+        init_gpu_resources();
+        setup_ui();
+        try {
+            run_main_loop();
+        } catch (...) {
+            shut_down();
+            throw;
+        }
+        shut_down();
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "Error: %s\n", e.what());
+        return 1;
+    }
 }
