@@ -1,6 +1,5 @@
 #include <glad/gl.h>
 // glad must come first.
-#define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
 #include <algorithm>

@@ -36,7 +36,8 @@ target_include_directories(threebody PRIVATE
     ${PROJECT_SOURCE_DIR} glad/include imgui imgui/backends implot stb)
 target_link_libraries(threebody PRIVATE glfw)
 # Shaders and fonts are read from the source tree, so the binary runs from anywhere.
-target_compile_definitions(threebody PRIVATE APP_ROOT="${PROJECT_SOURCE_DIR}")
+# GL comes from glad and ImGui's own loader, so GLFW must not pull in the system GL headers.
+target_compile_definitions(threebody PRIVATE APP_ROOT="${PROJECT_SOURCE_DIR}" GLFW_INCLUDE_NONE)
 
 # The executable lands in build/bin on every platform and generator.
 set_target_properties(threebody PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
