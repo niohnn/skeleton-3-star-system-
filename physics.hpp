@@ -225,6 +225,10 @@ inline std::vector<float> build_light_table(const Vec3s& pos, const Doubles& rad
                                             const Doubles* albedos,
                                             const std::vector<Rgb3>& star_colours) {
     const int n = static_cast<int>(pos.size());
+    if (radii.size() != pos.size() || star_colours.size() != star_luminosities.size() || count < 0 ||
+        count > n || star_luminosities.size() > pos.size() ||
+        (albedos && albedos->size() != pos.size()))
+        throw std::invalid_argument("light table requires consistent body and star arrays");
     const int row = LIGHT_TABLE_WIDTH * 4;
     std::vector<float> table(static_cast<size_t>(n) * row, 0.0f);
     auto texel = [&](int body, int t) { return &table[static_cast<size_t>(body) * row + t * 4]; };

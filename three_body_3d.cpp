@@ -1,6 +1,8 @@
 #include <glad/gl.h>
 // glad must come first.
+#ifndef GLFW_INCLUDE_NONE
 #define GLFW_INCLUDE_NONE
+#endif
 #include <GLFW/glfw3.h>
 #include <cstdio>
 #include <algorithm>
@@ -381,38 +383,53 @@ static Rgb main_sequence_color(double mass) {
 
 static double stellar_radius_au(StellarType type, double mass) {
     switch (type) {
-        case StellarType::BrownDwarf: return 0.10 * SUN_RADIUS_AU;
-        case StellarType::RedGiant: return 25.0 * SUN_RADIUS_AU;
+        case StellarType::BrownDwarf:
+            return 0.10 * SUN_RADIUS_AU * std::pow(std::max(mass, 1e-6) / 0.055, 0.1);
+        case StellarType::RedGiant:
+            return 25.0 * SUN_RADIUS_AU * std::pow(std::max(mass, 1e-6) / 1.2, 0.7);
         case StellarType::NeutronStar:
-        case StellarType::Pulsar: return 12.0 / 149597870700.0;
+        case StellarType::Pulsar:
+            return (12.0 * 1000.0 / AU_METERS) * std::pow(std::max(mass, 1e-6) / 1.4, -1.0 / 3.0);
         case StellarType::MainSequence:
         case StellarType::Count: return SUN_RADIUS_AU * std::pow(std::max(mass, 1e-6), 0.8);
     }
     return SUN_RADIUS_AU;
 }
 
-static double stellar_luminosity(StellarType type, double mass) {
+static double stellar_surface_temperature(StellarType type, double mass) {
     switch (type) {
-        case StellarType::BrownDwarf: return 8e-5 * std::pow(std::max(mass, 1e-6) / 0.055, 2.5);
-        case StellarType::RedGiant: return 120.0 * std::pow(std::max(mass, 1e-6) / 1.2, 1.5);
-        case StellarType::NeutronStar: return 0.02;
-        case StellarType::Pulsar: return 0.05;
-        case StellarType::MainSequence:
-        case StellarType::Count: return luminosity(std::max(mass, 1e-12));
-    }
-    return luminosity(std::max(mass, 1e-12));
-}
-
-static double stellar_surface_temperature(StellarType type, double mass, double radius_au) {
-    switch (type) {
-        case StellarType::BrownDwarf: return 1500.0;
-        case StellarType::RedGiant: return 3600.0;
+        case StellarType::BrownDwarf:
+            return std::clamp(1300.0 * std::pow(std::max(mass, 1e-6) / 0.055, 0.4), 600.0, 2600.0);
+        case StellarType::RedGiant:
+            return 3600.0 * std::pow(std::max(mass, 1e-6) / 1.2, 0.03);
         case StellarType::NeutronStar: return 12000.0;
         case StellarType::Pulsar: return 18000.0;
         case StellarType::MainSequence:
-        case StellarType::Count: return star_temperature(mass, radius_au);
+        case StellarType::Count:
+            return SUN_TEMPERATURE_K * std::pow(std::max(mass, 1e-6), 0.475);
     }
-    return star_temperature(mass, radius_au);
+    return SUN_TEMPERATURE_K;
+}
+
+static double stellar_luminosity(StellarType type, double mass, double radius_au) {
+    double radius_solar = std::max(radius_au / SUN_RADIUS_AU, 1e-12);
+    switch (type) {
+        // Compact-remnant output is a tunable cooling/spin-down proxy, scaled by mass and emitting area.
+        case StellarType::NeutronStar:
+            return 0.02 * std::pow(std::max(mass, 1e-6) / 1.4, 1.5) *
+                   std::pow(radius_solar / (12.0 * 1000.0 / AU_METERS / SUN_RADIUS_AU), 2.0);
+        case StellarType::Pulsar:
+            return 0.05 * std::pow(std::max(mass, 1e-6) / 1.4, 2.0) *
+                   std::pow(radius_solar / (12.0 * 1000.0 / AU_METERS / SUN_RADIUS_AU), 2.0);
+        case StellarType::BrownDwarf:
+        case StellarType::RedGiant:
+        case StellarType::MainSequence:
+        case StellarType::Count: {
+            double temperature_ratio = stellar_surface_temperature(type, mass) / SUN_TEMPERATURE_K;
+            return radius_solar * radius_solar * std::pow(temperature_ratio, 4.0);
+        }
+    }
+    return 0.0;
 }
 
 static double density_for_radius(double mass, double radius_au) {
@@ -420,6 +437,11 @@ static double density_for_radius(double mass, double radius_au) {
     double mass_kg = mass * SOLAR_MASS_KG;
     double density_kg_m3 = mass_kg / ((4.0 / 3.0) * PI * radius_m * radius_m * radius_m);
     return density_kg_m3 / 1000.0;
+}
+
+static double volume_km3_for_radius(double radius_au) {
+    double radius_km = radius_au * AU_METERS / 1000.0;
+    return (4.0 / 3.0) * PI * radius_km * radius_km * radius_km;
 }
 
 struct SystemRecipe {
@@ -506,7 +528,8 @@ static void init_world() {
         star_colors.push_back(row.color);
         star_sizes.push_back(row.size);
         star_types.push_back(StellarType::MainSequence);
-        star_luminosities.push_back(luminosity(row.mass));
+        star_luminosities.push_back(stellar_luminosity(StellarType::MainSequence, row.mass,
+                                                       stellar_radius_au(StellarType::MainSequence, row.mass)));
     }
 
    
@@ -642,7 +665,7 @@ static void init_world() {
                                                           ? 75.0
                                                           : std::clamp(55.0 * std::pow(star_mass, 0.8), 22.0, 62.0));
         star_types.push_back(type);
-        star_luminosities.push_back(stellar_luminosity(type, star_mass));
+        star_luminosities.push_back(stellar_luminosity(type, star_mass, star_radius));
 
         int planet_count;
         double inner_radius, outer_radius;
@@ -657,7 +680,9 @@ static void init_world() {
             star_colors.push_back({1.0, 0.66, 0.38});
             star_sizes.push_back(115.0);
             star_types.push_back(StellarType::MainSequence);
-            star_luminosities.push_back(luminosity(companion_mass));
+            double companion_radius = stellar_radius_au(StellarType::MainSequence, companion_mass);
+            star_luminosities.push_back(
+                stellar_luminosity(StellarType::MainSequence, companion_mass, companion_radius));
             system_star_indices.push_back({first_star_index, first_star_index + 1});
             planet_count = 7;
             inner_radius = 0.55;
@@ -1285,6 +1310,8 @@ static void apply_scenario(const std::string& name) {
     initial_positions = s.pos;
     initial_velocities = s.vel;
     initial_masses = s.mass;
+    for (int star : TRINARY_STARS)
+        initial_volumes_km3[star] = volume_km3_for_radius(stellar_radius_au(star_types[star], initial_masses[star]));
     for (size_t k = 0; k < TRINARY_PLANETS.size(); ++k) planet_orbit_radii[TRINARY_PLANETS[k]] = s.planet_radii[k];
     reset_simulation();
 }
@@ -1426,6 +1453,8 @@ static void set_body_value(const std::string& property_name, int body_index, int
             masses[body_index] = value;
         else
             volumes_km3[body_index] = value;
+        if (property_name == "mass" && body_index < NUM_STARS)
+            volumes_km3[body_index] = volume_km3_for_radius(stellar_radius_au(star_types[body_index], value));
         update_body_physics(body_index);
         if (property_name == "mass") reset_history();
         invalidate_physics_cache();
@@ -3759,12 +3788,11 @@ static void write_lights(const Vec3s& shown_positions, const Doubles& shown_radi
     Doubles star_luminosities(NUM_STARS);
     std::vector<Rgb3> star_colours(NUM_STARS, Rgb3{1.0, 1.0, 1.0});
     for (int i = 0; i < NUM_STARS; ++i) {
-        star_luminosities[i] = stellar_luminosity(star_types[i], masses[i]);
+        star_luminosities[i] = stellar_luminosity(star_types[i], masses[i], collision_radii[i]);
         star_type_ids[i] = static_cast<GLint>(star_types[i]);
         star_render_enabled[i] = star_should_render(i) ? 1 : 0;
         if (show_star_colour)
-            star_colours[i] = blackbody_rgb(stellar_surface_temperature(star_types[i], masses[i],
-                                                                        collision_radii[i]));
+            star_colours[i] = blackbody_rgb(stellar_surface_temperature(star_types[i], masses[i]));
         for (int k = 0; k < 3; ++k) {
             star_light_data[i * 4 + k] = static_cast<float>(shown_positions[i][k]);
             star_light_color_data[i * 4 + k] = static_cast<float>(star_colours[i][k]);
@@ -3850,7 +3878,7 @@ static void draw_background(const Mat4& projection, const Mat4& view, int width,
     }
 }
 
-static void set_scene_uniforms(const Mat4& projection, const Mat4& view, double current_time) {
+static void set_scene_uniforms(const Mat4& projection, const Mat4& view) {
     auto mvp = gl_matrix(mat_mul(projection, view));
     set_mat4(point_program, "mvp", mvp);
     set_mat4(line_program, "mvp", mvp);
@@ -3893,7 +3921,7 @@ static GLuint ensure_star_program(StellarType type) {
 
 static void draw_scene(const Mat4& projection, const Mat4& view, double far_plane, int width, int height,
                        double current_time, double delta_time) {
-    set_scene_uniforms(projection, view, current_time);
+    set_scene_uniforms(projection, view);
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDepthMask(GL_TRUE);
