@@ -7,6 +7,10 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
+# Vendored, trimmed to what the build uses plus licenses: GLFW 3.6, Dear ImGui 1.93.2 WIP
+# (glfw + opengl3 backends), ImPlot 1.2 WIP, stb_image 2.34, stb_image_write 1.19, stb_truetype 1.28,
+# glad (GL 3.3 core).
+
 # GLFW from the vendored sources; only the library, X11 only on Linux.
 set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
 set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -29,10 +33,11 @@ add_executable(threebody
     implot/implot_items.cpp
 )
 target_include_directories(threebody PRIVATE
-    ${CMAKE_SOURCE_DIR} glad/include imgui imgui/backends implot stb)
+    ${PROJECT_SOURCE_DIR} glad/include imgui imgui/backends implot stb)
 target_link_libraries(threebody PRIVATE glfw)
 # Shaders and fonts are read from the source tree, so the binary runs from anywhere.
-target_compile_definitions(threebody PRIVATE APP_ROOT="${CMAKE_SOURCE_DIR}")
+# GL comes from glad and ImGui's own loader, so GLFW must not pull in the system GL headers.
+target_compile_definitions(threebody PRIVATE APP_ROOT="${PROJECT_SOURCE_DIR}" GLFW_INCLUDE_NONE)
 
 # The executable lands in build/bin on every platform and generator.
 set_target_properties(threebody PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
@@ -52,6 +57,8 @@ if(MSVC)
     set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT threebody)
 else()
     target_compile_options(threebody PRIVATE -Wall -Wno-unknown-pragmas)
+    # -Wextra only for our own code; the vendored sources stay as shipped.
+    set_source_files_properties(three_body_3d.cpp PROPERTIES COMPILE_OPTIONS -Wextra)
     find_package(OpenMP COMPONENTS CXX)
     if(OpenMP_CXX_FOUND)
         target_link_libraries(threebody PRIVATE OpenMP::OpenMP_CXX)

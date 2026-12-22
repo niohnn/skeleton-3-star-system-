@@ -27,7 +27,7 @@ constexpr double AU_METERS = 1.495978707e11;
 // this many bodies; with fewer, thread fork/join costs more than it saves.
 constexpr size_t OMP_MIN_BODIES = 32;
 
-// ---------- small vector types (stand-ins for the numpy arrays) ----------
+// ---------- small vector types ----------
 
 struct Vec3 {
     double x = 0.0, y = 0.0, z = 0.0;
