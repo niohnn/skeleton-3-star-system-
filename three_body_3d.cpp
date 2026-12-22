@@ -45,6 +45,21 @@ namespace fs = std::filesystem;
 using Rgba = std::array<float, 4>;
 using Rgb = std::array<double, 3>;
 
+enum class StellarType { MainSequence, BrownDwarf, RedGiant, NeutronStar, Pulsar, Count };
+static constexpr int STAR_TYPE_COUNT = static_cast<int>(StellarType::Count);
+
+static const char* stellar_type_name(StellarType type) {
+    switch (type) {
+        case StellarType::MainSequence: return "main-sequence star";
+        case StellarType::BrownDwarf: return "brown dwarf";
+        case StellarType::RedGiant: return "red giant";
+        case StellarType::NeutronStar: return "neutron star";
+        case StellarType::Pulsar: return "pulsar";
+        case StellarType::Count: break;
+    }
+    return "star";
+}
+
 static std::string fmt(const char* format, ...) {
     char buffer[1024];
     va_list args;
@@ -364,11 +379,61 @@ static Rgb main_sequence_color(double mass) {
     return {0.66, 0.78, 1.0};
 }
 
+static double stellar_radius_au(StellarType type, double mass) {
+    switch (type) {
+        case StellarType::BrownDwarf: return 0.10 * SUN_RADIUS_AU;
+        case StellarType::RedGiant: return 25.0 * SUN_RADIUS_AU;
+        case StellarType::NeutronStar:
+        case StellarType::Pulsar: return 12.0 / 149597870700.0;
+        case StellarType::MainSequence:
+        case StellarType::Count: return SUN_RADIUS_AU * std::pow(std::max(mass, 1e-6), 0.8);
+    }
+    return SUN_RADIUS_AU;
+}
+
+static double stellar_luminosity(StellarType type, double mass) {
+    switch (type) {
+        case StellarType::BrownDwarf: return 8e-5 * std::pow(std::max(mass, 1e-6) / 0.055, 2.5);
+        case StellarType::RedGiant: return 120.0 * std::pow(std::max(mass, 1e-6) / 1.2, 1.5);
+        case StellarType::NeutronStar: return 0.02;
+        case StellarType::Pulsar: return 0.05;
+        case StellarType::MainSequence:
+        case StellarType::Count: return luminosity(std::max(mass, 1e-12));
+    }
+    return luminosity(std::max(mass, 1e-12));
+}
+
+static double stellar_surface_temperature(StellarType type, double mass, double radius_au) {
+    switch (type) {
+        case StellarType::BrownDwarf: return 1500.0;
+        case StellarType::RedGiant: return 3600.0;
+        case StellarType::NeutronStar: return 12000.0;
+        case StellarType::Pulsar: return 18000.0;
+        case StellarType::MainSequence:
+        case StellarType::Count: return star_temperature(mass, radius_au);
+    }
+    return star_temperature(mass, radius_au);
+}
+
+static double density_for_radius(double mass, double radius_au) {
+    double radius_m = radius_au * AU_METERS;
+    double mass_kg = mass * SOLAR_MASS_KG;
+    double density_kg_m3 = mass_kg / ((4.0 / 3.0) * PI * radius_m * radius_m * radius_m);
+    return density_kg_m3 / 1000.0;
+}
+
+struct SystemRecipe {
+    int planet_count = 0;
+    double inner_orbit = 0.0, outer_orbit = 0.0, proxy_mass = 0.0;
+    uint64_t seed = 0;
+};
+
 // ---------- world state (filled in init_world) ----------
 
-static std::vector<double> star_masses, star_densities, star_sizes;
+static std::vector<double> star_masses, star_densities, star_sizes, star_luminosities;
 static Vec3s star_positions, star_velocities;
 static std::vector<Rgb> star_colors;
+static std::vector<StellarType> star_types;
 
 static std::vector<std::string> planet_names, planet_types;
 static std::vector<double> planet_rotation_period_hours, planet_masses, planet_densities,
@@ -381,6 +446,10 @@ static std::vector<std::string> system_names = {
     "Ghostline",     "Chrome Orchard", "Nightmarket",   "The Major Leagues",
 };
 static std::vector<std::vector<int>> system_star_indices, system_planet_indices;
+static std::vector<int> body_system;
+static std::vector<SystemRecipe> system_recipes;
+static std::vector<int> system_proxy_planet_indices;
+static std::vector<unsigned char> system_generated;
 
 static int NUM_STARS = 0, NUM_PLANETS = 0, NUM_BODIES = 0;
 static Doubles masses, densities, volumes_km3, collision_radii;
@@ -406,6 +475,14 @@ static Doubles body_visual_exaggeration, body_visual_scales, body_is_star, body_
 static Vec3s initial_positions, initial_velocities;
 static Doubles initial_masses, initial_volumes_km3, initial_body_visual_scales,
     initial_rotation_period_years, initial_rotation_phases;
+static std::vector<unsigned char> body_active, body_is_proxy, initial_body_active, initial_body_is_proxy;
+static bool atmospheres_initialized = false;
+static bool streamed_state_changed = false;
+static std::vector<int> active_physics_bodies, rendered_star_indices, rendered_planet_indices,
+    rendered_body_indices;
+static std::array<std::vector<int>, STAR_TYPE_COUNT> rendered_stars_by_type;
+static std::vector<int> active_relativistic_bodies;
+static int active_generated_system = -1;
 
 static Vec3 weighted_average(const Vec3s& values, const Doubles& weights, const std::vector<int>& idx) {
     Vec3 sum;
@@ -428,6 +505,8 @@ static void init_world() {
         star_velocities.push_back(row.velocity);
         star_colors.push_back(row.color);
         star_sizes.push_back(row.size);
+        star_types.push_back(StellarType::MainSequence);
+        star_luminosities.push_back(luminosity(row.mass));
     }
 
    
@@ -464,6 +543,9 @@ static void init_world() {
         for (int i = 0; i < static_cast<int>(planet_masses.size()); ++i) p.push_back(i);
         system_star_indices.push_back(s);
         system_planet_indices.push_back(p);
+        system_recipes.push_back({});
+        system_proxy_planet_indices.push_back(-1);
+        system_generated.push_back(1);
     }
 
     double central_mass = 0.0;
@@ -483,12 +565,8 @@ static void init_world() {
         central_velocity /= central_mass;
     }
 
-    const std::vector<Rgb> rocky_colors = {
-        {0.62, 0.48, 0.38}, {0.72, 0.34, 0.22}, {0.76, 0.68, 0.50}, {0.48, 0.52, 0.55}};
-    const std::vector<Rgb> gas_colors = {
-        {0.78, 0.56, 0.36}, {0.67, 0.72, 0.78}, {0.82, 0.72, 0.54}, {0.57, 0.64, 0.72}};
-
     Rng system_rng(20261109);
+    int next_planet_slot = static_cast<int>(planet_names.size());
 
     for (size_t system_index = 1; system_index < system_names.size(); ++system_index) {
         const std::string& system_name = system_names[system_index];
@@ -509,9 +587,21 @@ static void init_world() {
         Vec3 system_position = central_position + direction * distance;
         Vec3 system_velocity = central_velocity + tangent * std::sqrt(G * central_mass / distance);
 
+        StellarType type = StellarType::MainSequence;
+        if (system_name == "Neonwake") type = StellarType::BrownDwarf;
+        else if (system_name == "Glass Meridian") type = StellarType::RedGiant;
+        else if (system_name == "Rustbelt Reach") type = StellarType::NeutronStar;
+        else if (system_name == "Blue Static") type = StellarType::Pulsar;
         double star_mass = is_major_leagues
                                ? 2.0
-                               : std::exp(system_rng.uniform(std::log(0.2), std::log(1.4)));
+                               : type == StellarType::BrownDwarf
+                                     ? 0.055
+                                     : type == StellarType::RedGiant
+                                           ? 1.2
+                                           : type == StellarType::NeutronStar || type == StellarType::Pulsar
+                                                 ? 1.4
+                                                 : std::exp(system_rng.uniform(std::log(0.2), std::log(1.4)));
+        double star_radius = stellar_radius_au(type, star_mass);
         double companion_mass = is_major_leagues ? 1.6 : 0.0;
         double planet_central_mass = star_mass + companion_mass;
 
@@ -535,24 +625,39 @@ static void init_world() {
         }
 
         star_masses.push_back(star_mass);
-        star_densities.push_back(1.41 * std::pow(star_mass, -1.4));
+        star_densities.push_back(density_for_radius(star_mass, star_radius));
         star_positions.push_back(primary_position);
         star_velocities.push_back(primary_velocity);
-        star_colors.push_back(main_sequence_color(star_mass));
+        star_colors.push_back(type == StellarType::MainSequence
+                                  ? main_sequence_color(star_mass)
+                                  : type == StellarType::BrownDwarf
+                                        ? Rgb{0.78, 0.25, 0.08}
+                                        : type == StellarType::RedGiant
+                                              ? Rgb{1.0, 0.30, 0.08}
+                                              : Rgb{0.72, 0.86, 1.0});
         star_sizes.push_back(is_major_leagues ? 125.0
-                                              : std::clamp(55.0 * std::pow(star_mass, 0.8), 22.0, 62.0));
+                                              : type == StellarType::RedGiant
+                                                    ? 110.0
+                                                    : type == StellarType::NeutronStar || type == StellarType::Pulsar
+                                                          ? 75.0
+                                                          : std::clamp(55.0 * std::pow(star_mass, 0.8), 22.0, 62.0));
+        star_types.push_back(type);
+        star_luminosities.push_back(stellar_luminosity(type, star_mass));
 
         int planet_count;
         double inner_radius, outer_radius;
         if (is_major_leagues) {
             star_masses.push_back(companion_mass);
-            star_densities.push_back(1.41 * std::pow(companion_mass, -1.4));
+            star_densities.push_back(density_for_radius(companion_mass,
+                                                        stellar_radius_au(StellarType::MainSequence, companion_mass)));
             star_positions.push_back(system_position +
                                      (star_mass / planet_central_mass) * binary_separation * tangent);
             star_velocities.push_back(system_velocity +
                                       (star_mass / planet_central_mass) * relative_speed * binary_normal);
             star_colors.push_back({1.0, 0.66, 0.38});
             star_sizes.push_back(115.0);
+            star_types.push_back(StellarType::MainSequence);
+            star_luminosities.push_back(luminosity(companion_mass));
             system_star_indices.push_back({first_star_index, first_star_index + 1});
             planet_count = 7;
             inner_radius = 0.55;
@@ -564,67 +669,36 @@ static void init_world() {
             outer_radius = system_rng.uniform(0.8, 3.0);
         }
 
-        // geomspace(inner, outer, planet_count), then jitter and sort
-        Doubles orbit_radii(planet_count);
-        for (int k = 0; k < planet_count; ++k) {
-            double t = planet_count == 1 ? 0.0 : static_cast<double>(k) / (planet_count - 1);
-            orbit_radii[k] = inner_radius * std::pow(outer_radius / inner_radius, t);
-        }
-        for (double& r : orbit_radii) r *= system_rng.uniform(0.92, 1.08);
-
-        for (double& r : orbit_radii) r *= 3.0;
-
-        std::sort(orbit_radii.begin(), orbit_radii.end());
-
+        inner_radius = std::max(inner_radius, 2.5 * star_radius / 3.0);
+        SystemRecipe recipe;
+        recipe.planet_count = planet_count;
+        recipe.inner_orbit = inner_radius * 3.0;
+        recipe.outer_orbit = outer_radius * 3.0 * 1.08;
+        recipe.proxy_mass = planet_count * 1e-4;
+        recipe.seed = 20261222 + 977 * system_index;
+        system_recipes.push_back(recipe);
         std::vector<int> this_system_planets;
-
-        for (int planet_number = 1; planet_number <= planet_count; ++planet_number) {
-            double orbit_radius = orbit_radii[planet_number - 1];
-            this_system_planets.push_back(static_cast<int>(planet_masses.size()));
-
-            bool is_gas = system_rng.random() < 0.35;
-            planet_types.push_back(is_gas ? "gas" : "rocky");
-            planet_names.push_back(system_name + " " + std::to_string(planet_number));
-
-            if (is_gas) {
-                planet_masses.push_back(system_rng.uniform(2e-5, 5e-4));
-                planet_densities.push_back(system_rng.uniform(0.4, 1.8));
-                planet_colors.push_back(gas_colors[system_rng.integers(0, static_cast<int>(gas_colors.size()))]);
-                planet_sizes.push_back(system_rng.uniform(8.0, 14.0));
-                planet_rotation_period_hours.push_back(10.5);
-            } else {
-                planet_masses.push_back(system_rng.uniform(1e-6, 2e-5));
-                planet_densities.push_back(system_rng.uniform(3.0, 7.0));
-                planet_colors.push_back(rocky_colors[system_rng.integers(0, static_cast<int>(rocky_colors.size()))]);
-                planet_sizes.push_back(system_rng.uniform(5.0, 9.0));
-                planet_rotation_period_hours.push_back(24.0);
-            }
-
-            planet_orbit_radii.push_back(orbit_radius);
-
-            double angle = system_rng.uniform(0.0, 2.0 * PI);
-            Vec3 normal = system_rng.normal3();
-            normal /= norm(normal);
-
-            Vec3 axis_u = cross(normal, Vec3{0.0, 1.0, 0.0});
-            if (norm(axis_u) < 1e-8) axis_u = cross(normal, Vec3{1.0, 0.0, 0.0});
-            axis_u /= norm(axis_u);
-            Vec3 axis_v = cross(normal, axis_u);
-
-            Vec3 radial = std::cos(angle) * axis_u + std::sin(angle) * axis_v;
-            Vec3 orbital_tangent = -std::sin(angle) * axis_u + std::cos(angle) * axis_v;
-
-            planet_positions.push_back(system_position + orbit_radius * radial);
-            planet_velocities.push_back(system_velocity +
-                                        std::sqrt(G * planet_central_mass / orbit_radius) * orbital_tangent);
-        }
-
+        int first_planet_slot = next_planet_slot;
+        for (int k = 0; k < planet_count; ++k) this_system_planets.push_back(next_planet_slot++);
+        system_proxy_planet_indices.push_back(first_planet_slot);
         system_planet_indices.push_back(this_system_planets);
+        system_generated.push_back(0);
     }
 
     NUM_STARS = static_cast<int>(star_masses.size());
-    NUM_PLANETS = static_cast<int>(planet_masses.size());
+    NUM_PLANETS = 0;
+    for (const auto& slots : system_planet_indices) NUM_PLANETS += static_cast<int>(slots.size());
     NUM_BODIES = NUM_STARS + NUM_PLANETS;
+    planet_names.resize(NUM_PLANETS);
+    planet_types.resize(NUM_PLANETS);
+    planet_rotation_period_hours.resize(NUM_PLANETS, 0.0);
+    planet_masses.resize(NUM_PLANETS, 0.0);
+    planet_densities.resize(NUM_PLANETS, 0.0);
+    planet_orbit_radii.resize(NUM_PLANETS, 0.0);
+    planet_sizes.resize(NUM_PLANETS, 0.0);
+    planet_colors.resize(NUM_PLANETS, Rgb{});
+    planet_positions.resize(NUM_PLANETS);
+    planet_velocities.resize(NUM_PLANETS);
     if (NUM_STARS > MAX_STAR_LIGHTS)
         throw std::runtime_error("At most " + std::to_string(MAX_STAR_LIGHTS) +
                                  " stars can be used as shader light sources.");
@@ -638,6 +712,38 @@ static void init_world() {
     positions.insert(positions.end(), planet_positions.begin(), planet_positions.end());
     velocities = star_velocities;
     velocities.insert(velocities.end(), planet_velocities.begin(), planet_velocities.end());
+    body_active.assign(NUM_BODIES, 0);
+    body_is_proxy.assign(NUM_BODIES, 0);
+    for (int i = 0; i < NUM_STARS; ++i) body_active[i] = 1;
+    for (int planet : system_planet_indices[0]) body_active[NUM_STARS + planet] = 1;
+    // Dormant systems keep one gravitating proxy at the deterministic planets' barycentre.
+    for (size_t s = 1; s < system_planet_indices.size(); ++s) {
+        const auto& recipe = system_recipes[s];
+        const auto& slots = system_planet_indices[s];
+        int proxy = NUM_STARS + system_proxy_planet_indices[s];
+        Rng proxy_rng(recipe.seed);
+        Doubles weights(slots.size()), orbits(slots.size());
+        double weight_sum = 0.0, host_mass = 0.0;
+        for (size_t k = 0; k < slots.size(); ++k) {
+            double type_weight = k % 3 == 0 ? 1.0 : (k % 3 == 1 ? 2.5 : 1.6);
+            weights[k] = type_weight * proxy_rng.uniform(0.7, 1.3);
+            weight_sum += weights[k];
+            double fraction = slots.size() > 1 ? static_cast<double>(k) / (slots.size() - 1) : 0.0;
+            orbits[k] = recipe.inner_orbit * std::pow(recipe.outer_orbit / recipe.inner_orbit, fraction);
+        }
+        for (int star : system_star_indices[s]) host_mass += masses[star];
+        auto [offsets, orbit_velocities] = circular_planet_orbits(orbits, host_mass);
+        Vec3 proxy_offset, proxy_velocity;
+        for (size_t k = 0; k < slots.size(); ++k) {
+            proxy_offset += (weights[k] / weight_sum) * offsets[k];
+            proxy_velocity += (weights[k] / weight_sum) * orbit_velocities[k];
+        }
+        masses[proxy] = recipe.proxy_mass;
+        positions[proxy] = weighted_average(positions, masses, system_star_indices[s]) + proxy_offset;
+        velocities[proxy] = weighted_average(velocities, masses, system_star_indices[s]) + proxy_velocity;
+        body_active[proxy] = 1;
+        body_is_proxy[proxy] = 1;
+    }
     {
         Vec3 momentum;
         double total_mass = 0.0;
@@ -658,15 +764,23 @@ static void init_world() {
     }
     body_names = star_names;
     body_names.insert(body_names.end(), planet_names.begin(), planet_names.end());
+    for (size_t s = 1; s < system_proxy_planet_indices.size(); ++s)
+        body_names[NUM_STARS + system_proxy_planet_indices[s]] = system_names[s] + " planetary mass proxy";
 
     // ============================================================
     // SPIN
     // ============================================================
     Rng rotation_rng(20261119);
-    for (int i = 0; i < NUM_STARS; ++i)
-        star_rotation_period_years.push_back(std::clamp(25.0 / std::sqrt(masses[i]), 5.0, 60.0) / DAYS_PER_YEAR);
+    for (int i = 0; i < NUM_STARS; ++i) {
+        double period_days = std::clamp(25.0 / std::sqrt(masses[i]), 5.0, 60.0);
+        if (star_types[i] == StellarType::BrownDwarf) period_days = 0.5;
+        else if (star_types[i] == StellarType::RedGiant) period_days = 100.0;
+        else if (star_types[i] == StellarType::NeutronStar) period_days = 1.0 / 86400.0;
+        else if (star_types[i] == StellarType::Pulsar) period_days = 0.1 / 86400.0;
+        star_rotation_period_years.push_back(period_days / DAYS_PER_YEAR);
+    }
     for (double hours : planet_rotation_period_hours)
-        planet_rotation_period_years.push_back(hours / (24.0 * DAYS_PER_YEAR));
+        planet_rotation_period_years.push_back(hours > 0.0 ? hours / (24.0 * DAYS_PER_YEAR) : 1.0);
     rotation_period_years = star_rotation_period_years;
     rotation_period_years.insert(rotation_period_years.end(), planet_rotation_period_years.begin(),
                                  planet_rotation_period_years.end());
@@ -680,6 +794,7 @@ static void init_world() {
 
     // Planet spin axes: tilted up to 30 degrees from the orbit normal.
     for (size_t system_index = 0; system_index < system_planet_indices.size(); ++system_index) {
+        if (!system_generated[system_index]) continue;
         const auto& star_indices = system_star_indices[system_index];
         Vec3 system_center = weighted_average(positions, masses, star_indices);
         Vec3 system_velocity = weighted_average(velocities, masses, star_indices);
@@ -712,6 +827,7 @@ static void init_world() {
     collision_radii.resize(NUM_BODIES);
     volumes_km3.resize(NUM_BODIES);
     for (int i = 0; i < NUM_BODIES; ++i) {
+        if (!body_active[i] || body_is_proxy[i]) continue;
         collision_radii[i] = sphere_radius_au(masses[i], densities[i]);
         double r_km = collision_radii[i] * AU_METERS / 1000.0;
         volumes_km3[i] = (4.0 / 3.0) * PI * r_km * r_km * r_km;
@@ -721,15 +837,20 @@ static void init_world() {
     body_colors.insert(body_colors.end(), planet_colors.begin(), planet_colors.end());
     body_reference_pixel_sizes = star_sizes;
     body_reference_pixel_sizes.insert(body_reference_pixel_sizes.end(), planet_sizes.begin(), planet_sizes.end());
-    body_visual_exaggeration.resize(NUM_BODIES);
-    for (int i = 0; i < NUM_BODIES; ++i)
+    body_visual_exaggeration.assign(NUM_BODIES, 0.0);
+    for (int i = 0; i < NUM_BODIES; ++i) {
+        if (!body_active[i] || body_is_proxy[i]) continue;
         body_visual_exaggeration[i] = body_reference_pixel_sizes[i] * REFERENCE_CAMERA_DISTANCE_AU /
                                       (REFERENCE_PROJECTION_SCALE * HEIGHT * collision_radii[i]);
-    body_visual_scales.assign(NUM_BODIES, 1.0);
+    }
+    body_visual_scales.assign(NUM_BODIES, 0.0);
+    for (int i = 0; i < NUM_BODIES; ++i)
+        if (body_active[i] && !body_is_proxy[i]) body_visual_scales[i] = 1.0;
     body_is_star.assign(NUM_BODIES, 0.0);
     for (int i = 0; i < NUM_STARS; ++i) body_is_star[i] = 1.0;
     body_is_gas.assign(NUM_BODIES, 0.0);
-    for (int i = 0; i < NUM_PLANETS; ++i) body_is_gas[NUM_STARS + i] = planet_types[i] == "gas" ? 1.0 : 0.0;
+    for (int i = 0; i < NUM_PLANETS; ++i)
+        body_is_gas[NUM_STARS + i] = planet_types[i] == "gas" ? 1.0 : 0.0;
 
     Rng shape_rng(777);
     body_seeds.resize(NUM_BODIES);
@@ -755,12 +876,15 @@ static void init_world() {
     initial_body_visual_scales = body_visual_scales;
     initial_rotation_period_years = rotation_period_years;
     initial_rotation_phases = rotation_phases;
+    initial_body_active = body_active;
+    initial_body_is_proxy = body_is_proxy;
 }
 
 // Recompute density and radius from mass and volume (one body, or all by default).
 static void update_body_physics(int body_index) {
     int lo = body_index < 0 ? 0 : body_index, hi = body_index < 0 ? NUM_BODIES : body_index + 1;
     for (int i = lo; i < hi; ++i) {
+        if (!body_active[i] || body_is_proxy[i]) continue;
         double volume_m3 = volumes_km3[i] * 1e9;
         densities[i] = masses[i] * SOLAR_MASS_KG / volume_m3 / 1000.0;
         double radius_km = std::cbrt(3.0 * volumes_km3[i] / (4.0 * PI));
@@ -768,11 +892,178 @@ static void update_body_physics(int body_index) {
     }
 }
 
+static void refresh_planet_appearance(int planet_index);
+static void rebuild_atmospheres();
+static void invalidate_physics_cache();
+static void forget_history(int body_index);
+
+static void clear_streamed_planet(int planet_index) {
+    const int body = NUM_STARS + planet_index;
+    body_active[body] = 0;
+    body_is_proxy[body] = 0;
+    masses[body] = 0.0;
+    densities[body] = 0.0;
+    volumes_km3[body] = 0.0;
+    collision_radii[body] = 0.0;
+    positions[body] = Vec3{};
+    velocities[body] = Vec3{};
+    rotation_period_years[body] = 1.0;
+    rotation_phases[body] = 0.0;
+    rotation_axes[body] = Vec3{};
+    body_names[body].clear();
+    planet_names[planet_index].clear();
+    planet_types[planet_index].clear();
+    planet_rotation_period_hours[planet_index] = 0.0;
+    planet_masses[planet_index] = 0.0;
+    planet_densities[planet_index] = 0.0;
+    planet_orbit_radii[planet_index] = 0.0;
+    planet_sizes[planet_index] = 0.0;
+    planet_colors[planet_index] = Rgb{};
+    body_is_gas[body] = 0.0;
+    body_oblateness[body] = 0.0;
+    body_roughness[body] = 0.0;
+    body_visual_exaggeration[body] = 0.0;
+    body_visual_scales[body] = 0.0;
+    refresh_planet_appearance(planet_index);
+}
+
+static void stream_system_planets(int system_index, bool generate) {
+    if (system_index <= 0 || system_index >= static_cast<int>(system_planet_indices.size())) return;
+    if (system_generated[system_index] == static_cast<unsigned char>(generate)) return;
+
+    const auto& slots = system_planet_indices[system_index];
+    const int proxy_body = NUM_STARS + system_proxy_planet_indices[system_index];
+    if (!generate) {
+        // Collapse detailed planets to their barycentre before freeing their physical state.
+        Vec3 center, center_velocity;
+        for (int planet : slots) {
+            int body = NUM_STARS + planet;
+            center += masses[body] * positions[body];
+            center_velocity += masses[body] * velocities[body];
+        }
+        center /= system_recipes[system_index].proxy_mass;
+        center_velocity /= system_recipes[system_index].proxy_mass;
+        for (int planet : slots) clear_streamed_planet(planet);
+        masses[proxy_body] = system_recipes[system_index].proxy_mass;
+        positions[proxy_body] = center;
+        velocities[proxy_body] = center_velocity;
+        body_active[proxy_body] = 1;
+        body_is_proxy[proxy_body] = 1;
+        body_names[proxy_body] = system_names[system_index] + " planetary mass proxy";
+        forget_history(proxy_body);
+        system_generated[system_index] = 0;
+    } else {
+        // Deterministic generation recreates the proxy mass and recentres it to preserve COM and momentum.
+        Vec3 center = positions[proxy_body];
+        Vec3 center_velocity = velocities[proxy_body];
+        Rng rng(system_recipes[system_index].seed);
+        std::vector<double> raw_masses(slots.size());
+        double raw_mass_sum = 0.0;
+        for (size_t k = 0; k < slots.size(); ++k) {
+            double type_weight = k % 3 == 0 ? 1.0 : (k % 3 == 1 ? 2.5 : 1.6);
+            raw_masses[k] = type_weight * rng.uniform(0.7, 1.3);
+            raw_mass_sum += raw_masses[k];
+        }
+
+        Doubles orbits(slots.size());
+        const auto& recipe = system_recipes[system_index];
+        const double orbit_span = recipe.outer_orbit / recipe.inner_orbit;
+        for (size_t k = 0; k < slots.size(); ++k) {
+            double fraction = slots.size() > 1 ? static_cast<double>(k) / (slots.size() - 1) : 0.0;
+            orbits[k] = recipe.inner_orbit * std::pow(orbit_span, fraction);
+        }
+        double system_mass = 0.0;
+        for (int star : system_star_indices[system_index]) system_mass += masses[star];
+        auto [offsets, orbit_velocities] = circular_planet_orbits(orbits, system_mass);
+
+        double assigned_mass = 0.0;
+        for (size_t k = 0; k < slots.size(); ++k) {
+            const int planet = slots[k];
+            const int body = NUM_STARS + planet;
+            bool gas = k % 3 == 1;
+            bool ice = k % 3 == 2;
+            double planet_mass = k + 1 == slots.size()
+                                     ? recipe.proxy_mass - assigned_mass
+                                     : recipe.proxy_mass * raw_masses[k] / raw_mass_sum;
+            assigned_mass += planet_mass;
+            double density = gas ? rng.uniform(0.3, 1.5) : ice ? rng.uniform(1.2, 2.5) : rng.uniform(3.0, 5.5);
+            double period_hours = rng.uniform(gas ? 8.0 : 12.0, gas ? 20.0 : 40.0);
+            Rgb color = gas ? Rgb{0.78, 0.64, 0.48}
+                            : ice ? Rgb{0.48, 0.68, 0.82}
+                                  : Rgb{0.68, 0.54, 0.40};
+
+            planet_names[planet] = system_names[system_index] + " " + (gas ? "Giant " : ice ? "Ice " : "Rock ") +
+                                   std::to_string(k + 1);
+            planet_types[planet] = gas ? "gas" : ice ? "ice" : "rocky";
+            planet_rotation_period_hours[planet] = period_hours;
+            planet_masses[planet] = planet_mass;
+            planet_densities[planet] = density;
+            planet_orbit_radii[planet] = orbits[k];
+            planet_sizes[planet] = gas ? 9.0 : 5.5;
+            planet_colors[planet] = color;
+
+            masses[body] = planet_mass;
+            densities[body] = density;
+            positions[body] = center + offsets[k];
+            velocities[body] = center_velocity + orbit_velocities[k];
+            body_active[body] = 1;
+            body_is_proxy[body] = 0;
+            body_names[body] = planet_names[planet];
+            body_is_gas[body] = gas ? 1.0 : 0.0;
+            rotation_period_years[body] = period_hours / (24.0 * DAYS_PER_YEAR);
+            rotation_phases[body] = rng.uniform(0.0, 2.0 * PI);
+            Vec3 normal = cross(offsets[k], orbit_velocities[k]);
+            rotation_axes[body] = normal / norm(normal);
+            body_seeds[body] = rng.uniform(0.0, 100.0);
+            body_oblateness[body] = gas ? std::clamp(1.0 / period_hours, 0.03, 0.12) : 0.0;
+            body_roughness[body] = gas ? 0.0 : rng.uniform(0.03, 0.10);
+            collision_radii[body] = sphere_radius_au(planet_mass, density);
+            double radius_km = collision_radii[body] * AU_METERS / 1000.0;
+            volumes_km3[body] = (4.0 / 3.0) * PI * radius_km * radius_km * radius_km;
+            body_visual_scales[body] = 1.0;
+            body_visual_exaggeration[body] = planet_sizes[planet] * REFERENCE_CAMERA_DISTANCE_AU /
+                                             (REFERENCE_PROJECTION_SCALE * HEIGHT * collision_radii[body]);
+            refresh_planet_appearance(planet);
+        }
+
+        Vec3 generated_center, generated_velocity;
+        for (int planet : slots) {
+            int body = NUM_STARS + planet;
+            generated_center += masses[body] * positions[body];
+            generated_velocity += masses[body] * velocities[body];
+        }
+        generated_center /= recipe.proxy_mass;
+        generated_velocity /= recipe.proxy_mass;
+        Vec3 position_shift = center - generated_center;
+        Vec3 velocity_shift = center_velocity - generated_velocity;
+        for (int planet : slots) {
+            int body = NUM_STARS + planet;
+            positions[body] += position_shift;
+            velocities[body] += velocity_shift;
+            forget_history(body);
+        }
+        masses[proxy_body] = 0.0;
+        body_active[proxy_body] = 0;
+        body_is_proxy[proxy_body] = 0;
+        body_names[proxy_body].clear();
+        forget_history(proxy_body);
+        system_generated[system_index] = 1;
+    }
+
+    streamed_state_changed = true;
+    invalidate_physics_cache();
+}
+
 // ============================================================
 // GRAVITY
 // ============================================================
 
-static Vec3s acceleration_now(const Vec3s& pos) { return acceleration(pos, masses, collision_radii); }
+static int active_relativistic_system = -1;
+static void update_active_relativistic_system();
+
+static Vec3s acceleration_now(const Vec3s& pos, const Vec3s& vel) {
+    return acceleration(pos, vel, masses, collision_radii, active_relativistic_bodies, &body_active);
+}
 static std::optional<Vec3s> cached_acceleration;
 static bool diagnostics_rebaseline = true;
 
@@ -809,11 +1100,12 @@ static bool physics_step() {
     Vec3s previous_positions = positions;
     Vec3s previous_velocities = velocities;
 
-    Vec3s a0 = cached_acceleration ? *cached_acceleration : acceleration_now(positions);
-    static const AccelFn accel = [](const Vec3s& p) { return acceleration_now(p); };
+    update_active_relativistic_system();
+    Vec3s a0 = cached_acceleration ? *cached_acceleration : acceleration_now(positions, velocities);
+    static const AccelFn accel = [](const Vec3s& p, const Vec3s& v) { return acceleration_now(p, v); };
     std::optional<Vec3s> a_end = find_integrator(integrator_name)(positions, velocities, DT, a0, accel);
 
-    auto collision = detect_collision(positions, previous_positions, collision_radii);
+    auto collision = detect_collision(positions, previous_positions, collision_radii, &body_active, &body_is_proxy);
     if (collision) {
         positions = previous_positions;
         velocities = previous_velocities;
@@ -1155,6 +1447,11 @@ static void set_body_value(const std::string& property_name, int body_index, int
 static double last_trail_update = 0.0;
 
 static void reset_simulation() {
+    if (active_generated_system > 0) stream_system_planets(active_generated_system, false);
+    active_generated_system = -1;
+    for (size_t s = 1; s < system_generated.size(); ++s) system_generated[s] = 0;
+    body_active = initial_body_active;
+    body_is_proxy = initial_body_is_proxy;
     positions = initial_positions;
     velocities = initial_velocities;
     masses = initial_masses;
@@ -1162,6 +1459,17 @@ static void reset_simulation() {
     body_visual_scales = initial_body_visual_scales;
     rotation_period_years = initial_rotation_period_years;
     rotation_phases = initial_rotation_phases;
+    for (size_t s = 1; s < system_proxy_planet_indices.size(); ++s) {
+        int proxy = NUM_STARS + system_proxy_planet_indices[s];
+        masses[proxy] = system_recipes[s].proxy_mass;
+        for (int planet : system_planet_indices[s]) clear_streamed_planet(planet);
+        body_active[proxy] = 1;
+        body_is_proxy[proxy] = 1;
+        positions[proxy] = initial_positions[proxy];
+        velocities[proxy] = initial_velocities[proxy];
+        body_names[proxy] = system_names[s] + " planetary mass proxy";
+    }
+    if (atmospheres_initialized) rebuild_atmospheres();
     update_body_physics();
 
     simulation_years = 0.0;
@@ -1388,12 +1696,17 @@ static void set_float_array(GLuint prog, const char* name, const float* data, in
     glUseProgram(prog);
     glUniform1fv(uloc(prog, name), count, data);
 }
+static void set_int_array(GLuint prog, const char* name, const GLint* data, int count) {
+    glUseProgram(prog);
+    glUniform1iv(uloc(prog, name), count, data);
+}
 
 // Float attribute layout for one interleaved buffer.
 struct Attrib {
     const char* name;
     int components;
 };
+static std::vector<Attrib> body_instance_attribs;
 static void bind_attribs(GLuint vao, GLuint program, GLuint buffer, const std::vector<Attrib>& attribs,
                          GLuint divisor = 0, int base_offset = 0) {
     glBindVertexArray(vao);
@@ -1420,8 +1733,10 @@ static void bind_attribs(GLuint vao, GLuint program, GLuint buffer, const std::v
 static GLFWwindow* window = nullptr;
 static const char* WINDOW_TITLE = "N-body Star Systems";
 
-static GLuint point_program, body_program, star_program, line_program, nebula_program, label_program;
-static GLuint nebula_vao, label_vao, star_vao;
+static GLuint point_program, body_program, line_program, nebula_program, label_program;
+static GLuint nebula_vao, label_vao;
+static std::array<GLuint, STAR_TYPE_COUNT> star_programs{}, star_vaos{};
+static std::array<GLint, MAX_STAR_LIGHTS> star_type_ids{}, star_render_enabled{};
 static std::vector<float> body_color_array;  // NUM_BODIES x 3
 static std::vector<float> star_light_data, star_light_color_data, star_radius_data;
 static std::vector<std::array<float, 3>> linear_body_colors;
@@ -1429,6 +1744,22 @@ static Doubles body_albedos;  // mean linear reflectance of each planet's palett
 static const int LIGHT_TABLE_UNIT = 1;
 static const int EXPOSURE_TEXTURE_UNIT = 3;
 static GLuint light_table_texture;
+
+static void refresh_planet_appearance(int planet_index) {
+    const int body = NUM_STARS + planet_index;
+    body_colors[body] = planet_colors[planet_index];
+    body_reference_pixel_sizes[body] = planet_sizes[planet_index];
+    std::array<float, 3> linear{};
+    for (int k = 0; k < 3; ++k) {
+        float c = static_cast<float>(planet_colors[planet_index][k]);
+        if (body_color_array.size() >= static_cast<size_t>((body + 1) * 3))
+            body_color_array[body * 3 + k] = c;
+        linear[k] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    }
+    if (linear_body_colors.size() > static_cast<size_t>(body)) linear_body_colors[body] = linear;
+    if (body_albedos.size() > static_cast<size_t>(body))
+        body_albedos[body] = (linear[0] + linear[1] + linear[2]) / 3.0;
+}
 
 // ============================================================
 // SYSTEM LABELS (rasterised textures drawn as screen-space quads)
@@ -1946,8 +2277,10 @@ static bool has_atmosphere(double seed, double is_gas) {
 }
 
 static void init_atmospheres() {
+    atmosphere_count = 0;
     std::vector<float> data;  // per shell: body, is_gas, haze rgb
     for (int i = NUM_STARS; i < NUM_BODIES; ++i) {
+        if (!body_active[i] || body_is_proxy[i]) continue;
         if (!has_atmosphere(body_seeds[i], body_is_gas[i])) continue;
         bool gas = body_is_gas[i] > 0.5;
         data.insert(data.end(), {static_cast<float>(i), static_cast<float>(body_is_gas[i]),
@@ -1977,6 +2310,7 @@ static void init_atmospheres() {
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, shell_index_buffer);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, shell_indices.size() * sizeof(uint32_t), shell_indices.data(),
                  GL_STATIC_DRAW);
+    atmospheres_initialized = true;
 }
 
 static void draw_atmospheres(const Mat4& projection, const Mat4& view) {
@@ -2003,6 +2337,14 @@ static void release_atmospheres() {
     glDeleteVertexArrays(1, &atmosphere_vao);
     for (GLuint b : {atmosphere_buffer, shell_buffer, shell_index_buffer}) glDeleteBuffers(1, &b);
     glDeleteProgram(atmosphere_program);
+    atmosphere_program = atmosphere_vao = atmosphere_buffer = shell_buffer = shell_index_buffer = 0;
+    atmosphere_count = 0;
+    atmospheres_initialized = false;
+}
+
+static void rebuild_atmospheres() {
+    release_atmospheres();
+    init_atmospheres();
 }
 
 // ============================================================
@@ -2015,6 +2357,11 @@ static int MAX_TRAIL_VERTICES = 0;
 
 // Stars come first, so hiding planets means drawing only the first NUM_STARS bodies.
 static int visible_body_count() { return show_planets ? NUM_BODIES : NUM_STARS; }
+static bool star_should_render(int star_index) {
+    return body_active[star_index] &&
+           (body_system.empty() || body_system[star_index] == 0 ||
+            body_system[star_index] == active_generated_system);
+}
 
 // Catmull-Rom resampling of a polyline.
 static Vec3s smooth_trail_points(const Vec3s& points, int samples_per_segment = 2) {
@@ -2083,6 +2430,7 @@ static void update_trails(const Vec3s& displayed_positions, const Doubles& displ
     for (int i = 0; i < count; ++i) {
         std::vector<float>& data = staged[i];
         data.clear();
+        if (!body_active[i] || body_is_proxy[i] || (i < NUM_STARS && !star_should_render(i))) continue;
 
         int cut = static_cast<int>(std::upper_bound(first, last, delayed[i]) - first);
         if (history_length < 2 || cut < 1) continue;
@@ -2145,7 +2493,55 @@ static FollowMode follow_mode = FollowMode::None;
 static int follow_index = 0;
 static double follow_distance = 1.0;
 static std::vector<std::vector<int>> system_body_indices;
-static std::vector<int> body_system;
+
+static void switch_generated_system(int system_index) {
+    if (system_index == active_generated_system) return;
+    if (active_generated_system > 0) stream_system_planets(active_generated_system, false);
+    active_generated_system = system_index;
+    if (active_generated_system > 0) stream_system_planets(active_generated_system, true);
+    if (atmospheres_initialized) rebuild_atmospheres();
+}
+
+static void update_streamed_system_for_camera() {
+    int nearest = -1;
+    double nearest_distance2 = std::numeric_limits<double>::infinity();
+    for (size_t s = 1; s < system_star_indices.size(); ++s) {
+        Vec3 center = weighted_average(positions, masses, system_star_indices[s]);
+        double distance2 = dot(camera_position - center, camera_position - center);
+        double activation_distance = std::max(12.0, system_recipes[s].outer_orbit * 5.0 + 2.0);
+        if (distance2 <= activation_distance * activation_distance && distance2 < nearest_distance2) {
+            nearest = static_cast<int>(s);
+            nearest_distance2 = distance2;
+        }
+    }
+    switch_generated_system(nearest);
+}
+
+static void update_active_relativistic_system() {
+    if (system_body_indices.empty()) return;
+    update_streamed_system_for_camera();
+
+    // The camera-nearest system is active; every system still receives global Newtonian gravity.
+    int nearest = -1;
+    double nearest_distance2 = std::numeric_limits<double>::infinity();
+    for (size_t s = 0; s < system_body_indices.size(); ++s) {
+        Vec3 center = weighted_average(positions, masses, system_body_indices[s]);
+        double distance2 = dot(camera_position - center, camera_position - center);
+        if (distance2 < nearest_distance2) {
+            nearest = static_cast<int>(s);
+            nearest_distance2 = distance2;
+        }
+    }
+
+    active_relativistic_system = nearest;
+    std::vector<int> relativistic_bodies;
+    for (int body : system_body_indices[static_cast<size_t>(nearest)])
+        if (body_active[body] && !body_is_proxy[body]) relativistic_bodies.push_back(body);
+    if (relativistic_bodies != active_relativistic_bodies) {
+        active_relativistic_bodies = std::move(relativistic_bodies);
+        invalidate_physics_cache();
+    }
+}
 
 static int selected_body = -1;  // -1 is None
 static int listed_system = 0;
@@ -2191,6 +2587,8 @@ static int pick_body(double x, double y) {
     int best = -1;
     double best_along = std::numeric_limits<double>::infinity();
     for (int i = 0; i < count; ++i) {
+        if (!body_active[i] || body_is_proxy[i]) continue;
+        if (i < NUM_STARS && !star_should_render(i)) continue;
         Vec3 offset = camera_body_positions[i] - camera_position;
         double along = dot(offset, ray);
         double miss = norm(offset - along * ray);
@@ -2365,7 +2763,8 @@ static void toggle_follow_selected() {
 
 static void update_follow_camera() {
     if (follow_mode == FollowMode::None) return;
-    if (follow_mode == FollowMode::Body && follow_index >= visible_body_count()) {
+    if (follow_mode == FollowMode::Body &&
+        (follow_index >= visible_body_count() || !body_active[follow_index] || body_is_proxy[follow_index])) {
         stop_following();
         return;
     }
@@ -2375,6 +2774,7 @@ static void update_follow_camera() {
 // Jump the camera to a viewpoint above and in front of a system.
 static void travel_to_system(int system_index) {
     stop_following();
+    switch_generated_system(system_index);
     Vec3 center = weighted_average(positions, masses, system_star_indices[system_index]);
 
     double largest_orbit = 0.0;
@@ -2432,7 +2832,9 @@ static double star_visible_fraction(int i) {
     double star_angle = std::asin(std::min(camera_body_radii[i] / distance, 1.0));
     double visible = 1.0;
     for (int j = 0; j < visible_body_count(); ++j) {
-        if (j == i) continue;
+        if (j == i || !body_active[j] || body_is_proxy[j] ||
+            (j < NUM_STARS && !star_should_render(j)))
+            continue;
         Vec3 to_body = camera_body_positions[j] - camera_position;
         double body_distance = norm(to_body);
         if (body_distance >= distance || body_distance <= camera_body_radii[j]) continue;
@@ -2449,6 +2851,7 @@ static void update_glare(const Mat4& projection, const Mat4& view, int width, in
     Mat4 view_projection = mat_mul(projection, view);
     double pixel_angle = 2.0 * std::tan(FOV_DEGREES * PI / 180.0 * 0.5) / height;
     for (int i = 0; i < NUM_STARS; ++i) {
+        if (!star_should_render(i)) continue;
         Vec3 c = camera_body_positions[i];
         double distance = norm(c - camera_position);
         if (distance <= camera_body_radii[i]) continue;
@@ -2490,6 +2893,7 @@ static void draw_corona(const Mat4& projection, const Mat4& view, double current
     set_mat4(corona_program, "projection", gl_matrix(projection));
     set_vec4_array(corona_program, "star_lights", star_light_data.data(), MAX_STAR_LIGHTS);
     set_vec4_array(corona_program, "star_light_colors", star_light_color_data.data(), MAX_STAR_LIGHTS);
+    set_int_array(corona_program, "star_enabled", star_render_enabled.data(), MAX_STAR_LIGHTS);
     set_float(corona_program, "time", static_cast<float>(current_time));
     glDepthMask(GL_FALSE);
     glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
@@ -2823,7 +3227,11 @@ static void draw_panel_head() {
     ImGui::PushFont(ui_fonts["Bold"], TITLE_SIZE);
     ImGui::TextUnformatted(WINDOW_TITLE);
     ImGui::PopFont();
-    note(fmt("%d stars, %d planets, %d systems", NUM_STARS, NUM_PLANETS, static_cast<int>(system_names.size())));
+    int loaded_planets = 0;
+    for (int p = 0; p < NUM_PLANETS; ++p)
+        if (body_active[NUM_STARS + p] && !body_is_proxy[NUM_STARS + p]) ++loaded_planets;
+    note(fmt("%d stars, %d loaded planets, %d systems", NUM_STARS, loaded_planets,
+             static_cast<int>(system_names.size())));
     ImGui::Dummy(ImVec2(0, 8 * ui_scale));
 
     // Reset discards the run, so it sits apart from Pause and stays unfilled.
@@ -2885,10 +3293,13 @@ static std::string short_body_name(int body_index) {
 
 static void draw_ephemeris_table(int system_index) {
     const auto& members = system_body_indices[system_index];
+    int active_rows = 0;
+    for (int body : members)
+        if (body_active[body]) ++active_rows;
     ImGuiTableFlags flags =
         ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_BordersOuterH | ImGuiTableFlags_ScrollY;
     float row_height = ImGui::GetFrameHeight();
-    int visible_rows = std::min(static_cast<int>(members.size()), 7) + 1;
+    int visible_rows = std::min(active_rows, 7) + 1;
     if (!ImGui::BeginTable("ephemeris", 3, flags, ImVec2(0, visible_rows * row_height))) return;
     ImGui::TableSetupScrollFreeze(0, 1);
     ImGui::TableSetupColumn("Body", ImGuiTableColumnFlags_WidthStretch);
@@ -2899,11 +3310,15 @@ static void draw_ephemeris_table(int system_index) {
     ImGui::PopStyleColor();
 
     for (int body_index : members) {
+        if (!body_active[body_index]) continue;
         ImGui::TableNextRow();
         ImGui::TableNextColumn();
-        bool clicked = ImGui::Selectable(fmt("##row%d", body_index).c_str(), body_index == selected_body,
-                                         ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap);
-        if (clicked) select_body(body_index);
+        bool proxy = body_is_proxy[body_index];
+        ImGuiSelectableFlags select_flags =
+            ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap;
+        if (proxy) select_flags |= ImGuiSelectableFlags_Disabled;
+        bool clicked = ImGui::Selectable(fmt("##row%d", body_index).c_str(), body_index == selected_body, select_flags);
+        if (clicked && !proxy) select_body(body_index);
         ImGui::SameLine();
         swatch(body_colors[body_index]);
         ImGui::TextUnformatted(short_body_name(body_index).c_str());
@@ -2919,8 +3334,8 @@ static void draw_ephemeris_table(int system_index) {
 static void draw_body_entry(int body_index) {
     heading(body_names[body_index]);
     swatch(body_colors[body_index]);
-    const char* kind = body_index < NUM_STARS ? "star" : "planet";
-    note(std::string(kind) + " in " + system_names[body_system[body_index]]);
+    std::string kind = body_index < NUM_STARS ? stellar_type_name(star_types[body_index]) : "planet";
+    note(kind + " in " + system_names[body_system[body_index]]);
 
     ImGuiTableFlags flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_BordersOuterH;
     if (ImGui::BeginTable("entry", 3, flags)) {
@@ -3000,9 +3415,11 @@ static void draw_bodies_tab() {
         if (ImGui::Button("Travel", ImVec2(-1, 0))) travel_to_system(listed_system);
         ImGui::EndTable();
     }
+    if (listed_system > 0 && !system_generated[listed_system])
+        note("Dormant: the stars remain in the gravity model; the planets are represented by a barycentric mass proxy.");
     draw_ephemeris_table(listed_system);
 
-    if (selected_body < 0) {
+    if (selected_body < 0 || !body_active[selected_body] || body_is_proxy[selected_body]) {
         heading("Entry");
         note("Click a body in the sky, or a row above, to open its entry.");
     } else {
@@ -3089,6 +3506,8 @@ static void draw_diagnostics_tab() {
     heading("Conservation");
     note("Drift since the baseline. The baseline resets after Reset, a body edit, "
          "or a change of integrator or dt.");
+    note("The active system's 2.5PN radiation reaction physically removes orbital energy; "
+         "the displayed conservation values remain Newtonian diagnostics.");
     auto [verdict, verdict_color] = energy_verdict(diagnostics.energy_error);
     if (begin_form("conservation", 190)) {
         struct Row {
@@ -3305,13 +3724,16 @@ static std::pair<Vec3s, Doubles> displayed_state() {
     Doubles shown_radii(NUM_BODIES);
     for (int i = 0; i < NUM_BODIES; ++i)
         shown_radii[i] = collision_radii[i] * body_visual_exaggeration[i] * body_visual_scales[i];
-    for (int i = 0; i < NUM_STARS; ++i) shown_radii[i] *= star_scale;
+    for (int i = 0; i < NUM_STARS; ++i)
+        shown_radii[i] = star_should_render(i) ? shown_radii[i] * star_scale : 0.0;
     for (int i = NUM_STARS; i < NUM_BODIES; ++i) shown_radii[i] *= planet_scale;
 
     int count = visible_body_count();
     Vec3s c(shown_positions.begin(), shown_positions.begin() + count);
     Doubles r(shown_radii.begin(), shown_radii.begin() + count);
     Doubles f(collision_radii.begin(), collision_radii.begin() + count);
+    for (int i = 0; i < count; ++i)
+        if (!body_active[i] || body_is_proxy[i] || (i < NUM_STARS && !star_should_render(i))) f[i] = 0.0;
     Doubles limited = limit_visual_overlap(c, r, f);
     std::copy(limited.begin(), limited.end(), shown_radii.begin());
     return {shown_positions, shown_radii};
@@ -3321,7 +3743,7 @@ static std::pair<Vec3s, Doubles> displayed_state() {
 static void refresh_trails(const Vec3s& shown_positions, const Doubles& shown_radii, int steps, double delta_time) {
     double now = perf_now();
     double interval = TRAIL_UPDATE_INTERVAL / std::max(time_scale, 1.0);
-    if (now - last_trail_update < interval) return;
+    if (!streamed_state_changed && now - last_trail_update < interval) return;
 
     // A body moves this far before the next refresh; keep the trail tip out of its sphere.
     double simulation_interval = DT * steps * interval / delta_time;
@@ -3329,6 +3751,7 @@ static void refresh_trails(const Vec3s& shown_positions, const Doubles& shown_ra
     for (int i = 0; i < NUM_BODIES; ++i) cut_radii[i] = shown_radii[i] + norm(velocities[i]) * simulation_interval;
     update_trails(shown_positions, cut_radii);
     last_trail_update = now;
+    streamed_state_changed = false;
 }
 
 // Star lights (blackbody colour from each star's temperature) and the per-body light table.
@@ -3336,8 +3759,12 @@ static void write_lights(const Vec3s& shown_positions, const Doubles& shown_radi
     Doubles star_luminosities(NUM_STARS);
     std::vector<Rgb3> star_colours(NUM_STARS, Rgb3{1.0, 1.0, 1.0});
     for (int i = 0; i < NUM_STARS; ++i) {
-        star_luminosities[i] = luminosity(std::max(masses[i], MIN_MASS_SOLAR));
-        if (show_star_colour) star_colours[i] = blackbody_rgb(star_temperature(masses[i], collision_radii[i]));
+        star_luminosities[i] = stellar_luminosity(star_types[i], masses[i]);
+        star_type_ids[i] = static_cast<GLint>(star_types[i]);
+        star_render_enabled[i] = star_should_render(i) ? 1 : 0;
+        if (show_star_colour)
+            star_colours[i] = blackbody_rgb(stellar_surface_temperature(star_types[i], masses[i],
+                                                                        collision_radii[i]));
         for (int k = 0; k < 3; ++k) {
             star_light_data[i * 4 + k] = static_cast<float>(shown_positions[i][k]);
             star_light_color_data[i * 4 + k] = static_cast<float>(star_colours[i][k]);
@@ -3386,6 +3813,7 @@ static CameraMatrices camera_matrices(const Vec3s& shown_positions, const Double
     double nearest_surface = std::numeric_limits<double>::infinity();
     int count = visible_body_count();
     for (int i = 0; i < NUM_BODIES; ++i) {
+        if (!body_active[i] || body_is_proxy[i] || (i < NUM_STARS && !star_should_render(i))) continue;
         double d = norm(shown_positions[i] - camera_position);
         far_extent = std::max(far_extent, d + shown_radii[i]);
         if (i < count) nearest_surface = std::min(nearest_surface, d - shown_radii[i] * GAS_SHELL);
@@ -3434,12 +3862,6 @@ static void set_scene_uniforms(const Mat4& projection, const Mat4& view, double 
     set_int(body_program, "use_shadows", show_shadows ? 1 : 0);
     set_int(body_program, "use_bounce", show_planetshine ? 1 : 0);
     set_vec3(body_program, "camera_position", camera_position);
-    set_mat4(star_program, "view", gl_matrix(view));
-    set_mat4(star_program, "projection", gl_matrix(projection));
-    set_vec4_array(star_program, "star_lights", star_light_data.data(), MAX_STAR_LIGHTS);
-    set_vec4_array(star_program, "star_light_colors", star_light_color_data.data(), MAX_STAR_LIGHTS);
-    set_vec3(star_program, "camera_position", camera_position);
-    set_float(star_program, "time", static_cast<float>(current_time));
     // The background and trails keep their display colour at the reference exposure.
     set_float(point_program, "exposure", static_cast<float>(REFERENCE_EXPOSURE));
     set_float(nebula_program, "exposure", static_cast<float>(REFERENCE_EXPOSURE));
@@ -3447,6 +3869,26 @@ static void set_scene_uniforms(const Mat4& projection, const Mat4& view, double 
     bind_texture(LIGHT_TABLE_UNIT, light_table_texture);
     bind_texture(EXPOSURE_TEXTURE_UNIT, exposure_targets[0].texture);
     glActiveTexture(GL_TEXTURE0);
+}
+
+static GLuint ensure_star_program(StellarType type) {
+    size_t index = static_cast<size_t>(type);
+    if (star_programs[index] != 0) return star_programs[index];
+
+    std::string fragment = STAR_FRAGMENT_SHADER;
+    size_t version_end = fragment.find('\n');
+    if (version_end == std::string::npos) throw std::runtime_error("Star shader is missing its version line.");
+    fragment.insert(version_end + 1, "#define STAR_TYPE " + std::to_string(index) + "\n");
+    GLuint program = make_program(STAR_VERTEX_SHADER, fragment);
+    GLuint vao = 0;
+    glGenVertexArrays(1, &vao);
+    bind_attribs(vao, program, sphere_buffer, {{"in_unit_position", 3}});
+    bind_attribs(vao, program, body_buffer, body_instance_attribs, 1);
+    glBindVertexArray(vao);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sphere_index_buffer);
+    star_programs[index] = program;
+    star_vaos[index] = vao;
+    return program;
 }
 
 static void draw_scene(const Mat4& projection, const Mat4& view, double far_plane, int width, int height,
@@ -3476,10 +3918,29 @@ static void draw_scene(const Mat4& projection, const Mat4& view, double far_plan
                                 planet_count);
     }
 
-    glUseProgram(star_program);
-    glBindVertexArray(star_vao);
-    glDrawElementsInstanced(GL_TRIANGLES, static_cast<GLsizei>(sphere_indices.size()), GL_UNSIGNED_INT, nullptr,
-                            NUM_STARS);
+    for (int type = 0; type < STAR_TYPE_COUNT; ++type) {
+        bool has_stars = false;
+        for (int star = 0; star < NUM_STARS; ++star)
+            if (star_render_enabled[star] && star_type_ids[star] == type) {
+                has_stars = true;
+                break;
+            }
+        if (!has_stars) continue;
+
+        GLuint program = ensure_star_program(static_cast<StellarType>(type));
+        set_mat4(program, "view", gl_matrix(view));
+        set_mat4(program, "projection", gl_matrix(projection));
+        set_vec4_array(program, "star_lights", star_light_data.data(), MAX_STAR_LIGHTS);
+        set_vec4_array(program, "star_light_colors", star_light_color_data.data(), MAX_STAR_LIGHTS);
+        set_int_array(program, "star_types", star_type_ids.data(), MAX_STAR_LIGHTS);
+        set_int_array(program, "star_enabled", star_render_enabled.data(), MAX_STAR_LIGHTS);
+        set_vec3(program, "camera_position", camera_position);
+        set_float(program, "time", static_cast<float>(current_time));
+        glUseProgram(program);
+        glBindVertexArray(star_vaos[static_cast<size_t>(type)]);
+        glDrawElementsInstanced(GL_TRIANGLES, static_cast<GLsizei>(sphere_indices.size()), GL_UNSIGNED_INT, nullptr,
+                                NUM_STARS);
+    }
     glEnable(GL_BLEND);
     if (show_corona) draw_corona(projection, view, current_time);
     if (show_atmospheres && show_planets) draw_atmospheres(projection, view);
@@ -3489,7 +3950,8 @@ static void draw_scene(const Mat4& projection, const Mat4& view, double far_plan
         glDepthMask(GL_FALSE);
         glUseProgram(line_program);
         for (int i = 0; i < count; ++i) {
-            if (trail_vaos[i] != 0 && trail_vertex_counts[i] > 1) {
+            if (body_active[i] && !body_is_proxy[i] && (i >= NUM_STARS || star_should_render(i)) &&
+                trail_vaos[i] != 0 && trail_vertex_counts[i] > 1) {
                 glBindVertexArray(trail_vaos[i]);
                 glDrawArrays(GL_LINE_STRIP, 0, trail_vertex_counts[i]);
             }
@@ -3533,11 +3995,14 @@ static void release_gl_resources() {
     glDeleteVertexArrays(1, &label_vao);
     glDeleteVertexArrays(1, &nebula_vao);
     glDeleteVertexArrays(1, &body_vao);
-    glDeleteVertexArrays(1, &star_vao);
     glDeleteBuffers(1, &body_buffer);
     glDeleteBuffers(1, &sphere_index_buffer);
     glDeleteBuffers(1, &sphere_buffer);
-    for (GLuint p : {label_program, nebula_program, point_program, line_program, star_program, body_program})
+    for (int type = 0; type < STAR_TYPE_COUNT; ++type) {
+        if (star_vaos[type]) glDeleteVertexArrays(1, &star_vaos[type]);
+        if (star_programs[type]) glDeleteProgram(star_programs[type]);
+    }
+    for (GLuint p : {label_program, nebula_program, point_program, line_program, body_program})
         glDeleteProgram(p);
     glDeleteTextures(1, &light_table_texture);
     release_atmospheres();
@@ -3631,7 +4096,6 @@ int main() {
     load_all_shaders();
     point_program = make_program(POINT_VERTEX_SHADER, POINT_FRAGMENT_SHADER);
     body_program = make_program(BODY_VERTEX_SHADER, BODY_FRAGMENT_SHADER);
-    star_program = make_program(STAR_VERTEX_SHADER, STAR_FRAGMENT_SHADER);
     line_program = make_program(LINE_VERTEX_SHADER, LINE_FRAGMENT_SHADER);
     nebula_program = make_program(FULLSCREEN_VERTEX_SHADER, NEBULA_FRAGMENT_SHADER);
     label_program = make_program(LABEL_VERTEX_SHADER, LABEL_FRAGMENT_SHADER);
@@ -3696,16 +4160,16 @@ int main() {
                  GL_DYNAMIC_DRAW);
     glGenVertexArrays(1, &body_vao);
     bind_attribs(body_vao, body_program, sphere_buffer, {{"in_unit_position", 3}});
-    const std::vector<Attrib> body_instance_attribs = {{"in_center", 3},
-                                                       {"in_color", 3},
-                                                       {"in_radius", 1},
-                                                       {"in_is_star", 1},
-                                                       {"in_rotation_axis", 3},
-                                                       {"in_rotation_angle", 1},
-                                                       {"in_is_gas", 1},
-                                                       {"in_seed", 1},
-                                                       {"in_oblateness", 1},
-                                                       {"in_roughness", 1}};
+    body_instance_attribs = {{"in_center", 3},
+                             {"in_color", 3},
+                             {"in_radius", 1},
+                             {"in_is_star", 1},
+                             {"in_rotation_axis", 3},
+                             {"in_rotation_angle", 1},
+                             {"in_is_gas", 1},
+                             {"in_seed", 1},
+                             {"in_oblateness", 1},
+                             {"in_roughness", 1}};
     bind_attribs(body_vao, body_program, body_buffer, body_instance_attribs, 1,
                  NUM_STARS * BODY_INSTANCE_FLOATS);
     glGenBuffers(1, &sphere_index_buffer);
@@ -3713,11 +4177,6 @@ int main() {
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sphere_index_buffer);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, sphere_indices.size() * sizeof(uint32_t), sphere_indices.data(),
                  GL_STATIC_DRAW);
-    glGenVertexArrays(1, &star_vao);
-    bind_attribs(star_vao, star_program, sphere_buffer, {{"in_unit_position", 3}});
-    bind_attribs(star_vao, star_program, body_buffer, body_instance_attribs, 1);
-    glBindVertexArray(star_vao);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sphere_index_buffer);
     init_glare_and_corona(body_instance_attribs);
 
     // Trajectories
@@ -3763,6 +4222,7 @@ int main() {
 
             update_camera(delta_time);
             update_follow_camera();
+            update_streamed_system_for_camera();
             constrain_camera_to_bodies(shown_positions, shown_radii);
 
             // The scene fills the window left of the panel, in framebuffer pixels.

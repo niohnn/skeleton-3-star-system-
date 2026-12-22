@@ -1,5 +1,8 @@
 #version 330
 // MAX_STAR_LIGHTS is defined by load_shader(); body_noise is included.
+#ifndef STAR_TYPE
+#define STAR_TYPE 0
+#endif
 
 in vec3 world_position;
 in vec3 world_normal;
@@ -11,6 +14,8 @@ flat in int body_index;
 
 uniform vec4 star_lights[MAX_STAR_LIGHTS];         // centre xyz, luminosity (L_sun)
 uniform vec4 star_light_colors[MAX_STAR_LIGHTS];   // unit luminance colour
+uniform int star_types[MAX_STAR_LIGHTS];
+uniform int star_enabled[MAX_STAR_LIGHTS];
 uniform vec3 camera_position;
 uniform float time;
 
@@ -95,11 +100,27 @@ vec3 star_radiance(vec3 s, vec3 axis, float mu) {
     float radius = star_radius;
     float surface = star_lights[body_index].w / (PI * radius * radius);
     vec3 color = star_light_colors[body_index].rgb * temperature_tint;
+#if STAR_TYPE == 1
+    float cloud = fbm3(s * 5.0 + vec3(body_seed));
+    float bands = 0.82 + 0.18 * sin(s.y * 28.0 + cloud * 4.0);
+    color = vec3(0.58, 0.19, 0.055) * (0.55 + 0.7 * cloud) * bands;
+#elif STAR_TYPE == 2
+    float convection = fbm3(s * 8.0 + vec3(body_seed)) * 0.35 + granulation(s) * 0.65;
+    color = vec3(1.0, 0.20, 0.035) * (0.7 + 0.5 * convection);
+#elif STAR_TYPE == 3
+    float cap = pow(max(abs(dot(s, axis)), 0.0), 10.0);
+    color = vec3(0.52, 0.72, 1.0) * (0.55 + 2.4 * cap);
+#elif STAR_TYPE == 4
+    float cap = pow(max(abs(dot(s, axis)), 0.0), 18.0);
+    float pulse = 0.78 + 0.22 * sin(time * 32.0 + body_seed);
+    color = vec3(0.48, 0.78, 1.0) * (0.45 + 3.2 * cap * pulse);
+#endif
     return color * surface * limb * cells * spots * (1.0 + faculae);
 }
 
 // Alpha -1 marks star pixels for the exposure meter.
 void main() {
+    if (star_enabled[body_index] == 0 || star_types[body_index] != STAR_TYPE) discard;
     vec3 n = normalize(world_normal);
     vec3 view_dir = normalize(camera_position - world_position);
     float mu = max(dot(n, view_dir), 0.0);

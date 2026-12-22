@@ -283,16 +283,93 @@ inline std::vector<float> build_light_table(const Vec3s& pos, const Doubles& rad
 // GRAVITY
 // ============================================================
 
-inline Vec3s acceleration(const Vec3s& pos, const Doubles& masses, const Doubles& radii) {
-    // Point-mass gravity, and a uniform sphere's linear force inside its radius.
+inline Vec3s two_point_five_pn_correction(const Vec3s& pos, const Vec3s& vel,
+                                          const Doubles& masses, const Doubles& radii,
+                                          const std::vector<int>& relativistic_bodies) {
+    // Apply isolated two-body PN terms per pair; cross-coupled many-body PN terms are omitted.
+    const size_t n = pos.size();
+    if (vel.size() != n || masses.size() != n || radii.size() != n)
+        throw std::invalid_argument("2.5PN gravity requires matching position, velocity, mass, and radius arrays");
+
+    std::vector<unsigned char> included(n, 0);
+    for (int body : relativistic_bodies) {
+        if (body < 0 || static_cast<size_t>(body) >= n)
+            throw std::out_of_range("2.5PN gravity body index out of range");
+        if (included[static_cast<size_t>(body)])
+            throw std::invalid_argument("2.5PN gravity body indices must be unique");
+        included[static_cast<size_t>(body)] = 1;
+    }
+
+    Vec3s correction(n);
+    const double c = C_AU_PER_YEAR;
+    const double c2 = c * c;
+    for (size_t i = 0; i < relativistic_bodies.size(); ++i) {
+        int a = relativistic_bodies[i];
+        for (size_t j = i + 1; j < relativistic_bodies.size(); ++j) {
+            int b = relativistic_bodies[j];
+            Vec3 separation = pos[a] - pos[b];
+            double distance = norm(separation);
+            if (distance <= radii[a] + radii[b] || distance < 1e-12) continue;
+
+            double mass_sum = masses[a] + masses[b];
+            if (!(masses[a] > 0.0) || !(masses[b] > 0.0) || !(mass_sum > 0.0))
+                throw std::invalid_argument("2.5PN gravity requires positive body masses");
+
+            Vec3 n = separation / distance;
+            Vec3 relative_velocity = vel[a] - vel[b];
+            double relative_speed2 = dot(relative_velocity, relative_velocity);
+            double radial_velocity = dot(n, relative_velocity);
+            double gamma = G * mass_sum / (distance * c2);
+            double v2 = relative_speed2 / c2;
+            double radial2 = radial_velocity * radial_velocity / c2;
+            double eta = masses[a] * masses[b] / (mass_sum * mass_sum);
+            double eta2 = eta * eta;
+
+            // Harmonic-coordinate two-body relative acceleration through 2.5PN.
+            double a1 = -(1.0 + 3.0 * eta) * v2 + 1.5 * eta * radial2 + (4.0 + 2.0 * eta) * gamma;
+            double b1 = (4.0 - 2.0 * eta) * radial_velocity / c;
+            double a2 = 0.75 * (12.0 + 29.0 * eta) * gamma * gamma +
+                        eta * (3.0 - 4.0 * eta) * v2 * v2 +
+                        1.875 * eta * (1.0 - 3.0 * eta) * radial2 * radial2 -
+                        1.5 * eta * (3.0 - 4.0 * eta) * v2 * radial2 -
+                        0.5 * eta * (13.0 - 4.0 * eta) * gamma * v2 -
+                        (2.0 + 25.0 * eta + 2.0 * eta2) * gamma * radial2;
+            double b2 = -0.5 * eta * (15.0 + 4.0 * eta) * v2 * radial_velocity / c +
+                        1.5 * eta * (3.0 + 2.0 * eta) * radial_velocity * radial_velocity *
+                            radial_velocity / c2 / c +
+                        0.5 * (4.0 + 41.0 * eta + 8.0 * eta2) * gamma * radial_velocity / c;
+            double a25 = -1.6 * eta * gamma * (radial_velocity / c) *
+                         (3.0 * v2 + (17.0 / 3.0) * gamma);
+            double b25 = 1.6 * eta * gamma * (v2 + 3.0 * gamma);
+
+            double pair_scale = -G * mass_sum / (distance * distance);
+            Vec3 pair_correction =
+                pair_scale * ((a1 + a2 + a25) * n + (b1 + b2 + b25) * (relative_velocity / c));
+            correction[a] += pair_correction * (masses[b] / mass_sum);
+            correction[b] -= pair_correction * (masses[a] / mass_sum);
+        }
+    }
+    return correction;
+}
+
+inline Vec3s acceleration(const Vec3s& pos, const Vec3s& vel, const Doubles& masses,
+                          const Doubles& radii, const std::vector<int>& relativistic_bodies,
+                          const std::vector<unsigned char>* active_bodies = nullptr) {
+    // Newtonian gravity remains global; pairwise 2.5PN corrections are limited to the active system.
     const size_t n = pos.size();
     Vec3s out(n);
+    if (vel.size() != n || masses.size() != n || radii.size() != n ||
+        (active_bodies && active_bodies->size() != n))
+        throw std::invalid_argument("gravity requires matching position, velocity, mass, and radius arrays");
+
     // Each iteration writes only out[i] and sums over j in a fixed order, so the
     // result is bit-identical to the serial loop regardless of thread count.
     #pragma omp parallel for schedule(static) if (n >= OMP_MIN_BODIES)
     for (size_t i = 0; i < n; ++i) {
+        if (active_bodies && !(*active_bodies)[i]) continue;
         Vec3 sum;
         for (size_t j = 0; j < n; ++j) {
+            if (i == j || masses[j] == 0.0 || (active_bodies && !(*active_bodies)[j])) continue;
             // delta points from body i toward body j.
             Vec3 delta = pos[j] - pos[i];
             double distance = norm(delta);
@@ -307,18 +384,27 @@ inline Vec3s acceleration(const Vec3s& pos, const Doubles& masses, const Doubles
         }
         out[i] = sum;
     }
+
+    if (!relativistic_bodies.empty()) {
+        Vec3s correction = two_point_five_pn_correction(pos, vel, masses, radii, relativistic_bodies);
+        for (int body : relativistic_bodies) out[static_cast<size_t>(body)] += correction[static_cast<size_t>(body)];
+    }
     return out;
+}
+
+inline Vec3s acceleration(const Vec3s& pos, const Doubles& masses, const Doubles& radii) {
+    return acceleration(pos, Vec3s(pos.size()), masses, radii, {});
 }
 
 // ============================================================
 // INTEGRATORS
 // Each advances pos/vel in place by dt. a_start is the acceleration at the
-// incoming positions and accel(pos) computes it; the return value is the
+// incoming state and accel(pos, vel) computes it; the return value is the
 // acceleration at the outgoing positions, or nullopt when the method does not
 // produce it.
 // ============================================================
 
-using AccelFn = std::function<Vec3s(const Vec3s&)>;
+using AccelFn = std::function<Vec3s(const Vec3s&, const Vec3s&)>;
 using StepFn = std::optional<Vec3s> (*)(Vec3s&, Vec3s&, double, const Vec3s&, const AccelFn&);
 
 inline std::optional<Vec3s> step_euler(Vec3s& pos, Vec3s& vel, double dt, const Vec3s& a_start,
@@ -339,10 +425,13 @@ inline std::optional<Vec3s> step_symplectic_euler(Vec3s& pos, Vec3s& vel, double
 
 inline std::optional<Vec3s> step_verlet(Vec3s& pos, Vec3s& vel, double dt, const Vec3s& a_start,
                                         const AccelFn& accel) {
-    // Velocity Verlet (kick-drift-kick): 2nd order, symplectic, time-reversible.
+    // Velocity Verlet (kick-drift-kick), with a predicted endpoint velocity for velocity-dependent forces.
     for (size_t i = 0; i < vel.size(); ++i) vel[i] += a_start[i] * (0.5 * dt);
     for (size_t i = 0; i < pos.size(); ++i) pos[i] += vel[i] * dt;
-    Vec3s a_end = accel(pos);
+    Vec3s endpoint_velocity = vel;
+    for (size_t i = 0; i < endpoint_velocity.size(); ++i)
+        endpoint_velocity[i] += a_start[i] * (0.5 * dt);
+    Vec3s a_end = accel(pos, endpoint_velocity);
     for (size_t i = 0; i < vel.size(); ++i) vel[i] += a_end[i] * (0.5 * dt);
     return a_end;
 }
@@ -351,9 +440,10 @@ inline std::optional<Vec3s> step_rk4(Vec3s& pos, Vec3s& vel, double dt, const Ve
                                      const AccelFn& accel) {
     // Classic Runge-Kutta: 4th order, but not symplectic -> slow secular energy drift.
     Vec3s x0 = pos, v0 = vel;
-    Vec3s k2x = v0 + (0.5 * dt) * a_start, k2v = accel(x0 + (0.5 * dt) * v0);
-    Vec3s k3x = v0 + (0.5 * dt) * k2v, k3v = accel(x0 + (0.5 * dt) * k2x);
-    Vec3s k4x = v0 + dt * k3v, k4v = accel(x0 + dt * k3x);
+    Vec3s k2x = v0, k2v = accel(x0 + (0.5 * dt) * v0, v0 + (0.5 * dt) * a_start);
+    Vec3s k3x = v0 + (0.5 * dt) * k2v;
+    Vec3s k3v = accel(x0 + (0.5 * dt) * k2x, v0 + (0.5 * dt) * k2v);
+    Vec3s k4x = v0 + dt * k3v, k4v = accel(x0 + dt * k3x, v0 + dt * k3v);
     pos = x0 + (dt / 6.0) * (v0 + 2.0 * k2x + 2.0 * k3x + k4x);
     vel = v0 + (dt / 6.0) * (a_start + 2.0 * k2v + 2.0 * k3v + k4v);
     return std::nullopt;
@@ -364,7 +454,7 @@ inline const double YOSHIDA_W0 = 1.0 - 2.0 * YOSHIDA_W1;
 
 inline std::optional<Vec3s> step_yoshida4(Vec3s& pos, Vec3s& vel, double dt, const Vec3s& a_start,
                                           const AccelFn& accel) {
-    // Yoshida (1990): three Verlet sub-steps (one backwards) give 4th order, still symplectic.
+    // Yoshida (1990): three Verlet sub-steps (one backwards) give 4th order for position-only forces.
     Vec3s a = a_start;
     for (double weight : {YOSHIDA_W1, YOSHIDA_W0, YOSHIDA_W1}) {
         a = *step_verlet(pos, vel, weight * dt, a, accel);
@@ -404,13 +494,16 @@ using StopFn = std::function<bool(const Vec3s&, const Vec3s&)>;
 
 inline Trajectory integrate(Vec3s pos, Vec3s vel, const Doubles& masses, const Doubles& radii,
                             double dt, long steps, const std::string& method,
-                            long record_every = 1, const StopFn& stop = nullptr) {
+                            long record_every = 1, const StopFn& stop = nullptr,
+                            const std::vector<int>& relativistic_bodies = {}) {
     // Integrate copies of pos/vel for `steps` steps of dt.
     //
     // Returns (times, positions, velocities) sampled every `record_every` steps, the
     // start included. `stop(pos, vel)` is checked at each sample and ends the run early.
     StepFn step = find_integrator(method);
-    AccelFn accel = [&](const Vec3s& p) { return acceleration(p, masses, radii); };
+    AccelFn accel = [&](const Vec3s& p, const Vec3s& v) {
+        return acceleration(p, v, masses, radii, relativistic_bodies);
+    };
 
     Trajectory out;
     size_t samples = static_cast<size_t>(steps / record_every + 1);
@@ -421,10 +514,10 @@ inline Trajectory integrate(Vec3s pos, Vec3s vel, const Doubles& masses, const D
     out.positions.push_back(pos);
     out.velocities.push_back(vel);
 
-    Vec3s a = accel(pos);
+    Vec3s a = accel(pos, vel);
     for (long i = 1; i <= steps; ++i) {
         std::optional<Vec3s> a_end = step(pos, vel, dt, a, accel);
-        a = a_end ? *a_end : accel(pos);
+        a = a_end ? *a_end : accel(pos, vel);
         if (i % record_every == 0) {
             out.times.push_back(static_cast<double>(i) * dt);
             out.positions.push_back(pos);
@@ -467,18 +560,28 @@ inline Conserved conserved_quantities(const Vec3s& pos, const Vec3s& vel, const 
 }
 
 inline std::optional<std::pair<int, int>> detect_collision(const Vec3s& pos, const Vec3s& previous_pos,
-                                                           const Doubles& radii) {
+                                                           const Doubles& radii,
+                                                           const std::vector<unsigned char>* active_bodies = nullptr,
+                                                           const std::vector<unsigned char>* proxy_bodies = nullptr) {
     // First pair (i, j) whose spheres touch while moving linearly from previous_pos to pos.
     const size_t n = pos.size();
+    if (previous_pos.size() != n || radii.size() != n ||
+        (active_bodies && active_bodies->size() != n) || (proxy_bodies && proxy_bodies->size() != n))
+        throw std::invalid_argument("collision detection requires matching body arrays");
     Doubles step_lengths(n);
-    for (size_t i = 0; i < n; ++i) step_lengths[i] = norm(pos[i] - previous_pos[i]);
+    for (size_t i = 0; i < n; ++i)
+        if ((!active_bodies || (*active_bodies)[i]) && (!proxy_bodies || !(*proxy_bodies)[i]))
+            step_lengths[i] = norm(pos[i] - previous_pos[i]);
 
     // Cheap rejection: the gap can shrink by at most both bodies' step lengths.
     double min_gap = std::numeric_limits<double>::infinity();
     #pragma omp parallel for schedule(static) reduction(min : min_gap) if (n >= OMP_MIN_BODIES)
     for (size_t i = 0; i < n; ++i)
         for (size_t j = 0; j < n; ++j) {
-            if (i == j) continue;
+            if (i == j || (active_bodies && !(*active_bodies)[i]) ||
+                (active_bodies && !(*active_bodies)[j]) || (proxy_bodies && (*proxy_bodies)[i]) ||
+                (proxy_bodies && (*proxy_bodies)[j]))
+                continue;
             double gap = norm(previous_pos[i] - previous_pos[j]) - step_lengths[i] -
                          step_lengths[j] - (radii[i] + radii[j]);
             min_gap = std::min(min_gap, gap);
@@ -487,6 +590,9 @@ inline std::optional<std::pair<int, int>> detect_collision(const Vec3s& pos, con
 
     for (size_t i = 0; i < n; ++i)
         for (size_t j = i + 1; j < n; ++j) {
+            if ((active_bodies && !(*active_bodies)[i]) || (active_bodies && !(*active_bodies)[j]) ||
+                (proxy_bodies && (*proxy_bodies)[i]) || (proxy_bodies && (*proxy_bodies)[j]))
+                continue;
             Vec3 offset = previous_pos[i] - previous_pos[j];
             Vec3 motion = (pos[i] - previous_pos[i]) - (pos[j] - previous_pos[j]);
             double motion_squared = dot(motion, motion);

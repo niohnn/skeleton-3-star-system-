@@ -14,6 +14,7 @@ flat in float radius;
 
 uniform vec4 star_lights[MAX_STAR_LIGHTS];
 uniform vec4 star_light_colors[MAX_STAR_LIGHTS];
+uniform int star_enabled[MAX_STAR_LIGHTS];
 uniform float time;
 
 out vec4 frag_color;
@@ -22,6 +23,7 @@ const float PI = 3.14159265;
 const vec3 H_ALPHA = vec3(1.0, 0.16, 0.32);  // 656 nm with a little H-beta, linear
 
 void main() {
+    if (star_enabled[star] == 0) discard;
     float r = length(plane);
     if (r < 1.0 || r > CORONA_EXTENT) discard;
     vec3 direction = normalize(world_direction);
