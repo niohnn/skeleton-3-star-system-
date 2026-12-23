@@ -287,26 +287,59 @@ inline std::vector<float> build_light_table(const Vec3s& pos, const Doubles& rad
 // GRAVITY
 // ============================================================
 
-inline Vec3s two_point_five_pn_correction(const Vec3s& pos, const Vec3s& vel,
-                                          const Doubles& masses, const Doubles& radii,
-                                          const std::vector<int>& relativistic_bodies) {
+// ---------------------------------------------------------------------------
+// 3PN two-body correction.
+//
+// Source: Blanchet & Iyer, Class. Quantum Grav. 20, 755 (2003), eqs. (22)-(23),
+// arXiv:gr-qc/0209089 -- relative acceleration of a binary in the centre-of-mass
+// frame, harmonic coordinates:
+//
+//     a = -(G m / r^2) [ (1 + A) n + B v ]
+//
+// Below, with c restored: u = rdot/c, w = v^2/c^2, g = G m /(r c^2), eta = m1 m2/m^2.
+// A and B are expansions in u, w, g.  We return only the post-Newtonian part
+// (the "1 +" Newtonian term is handled by acceleration()).
+// ---------------------------------------------------------------------------
+
+// Hadamard-regularisation constant of the 3PN equations. The dimensional-
+// regularisation value is the accepted one.
+constexpr double PN_LAMBDA = -1987.0 / 3080.0;
+
+// The 3PN terms contain ln(r / r0'). r0' is a coordinate (gauge) constant with the
+// dimension of a length; it has no physical meaning and drops out of every
+// gauge-invariant result. Changing it only shifts the coordinates by a tiny amount.
+constexpr double PN_GAUGE_LENGTH_AU = 1.0;
+
+// Which post-Newtonian orders to include. All on = full 3PN with 2.5PN radiation reaction.
+struct PnTerms {
+    bool pn1 = true;
+    bool pn2 = true;
+    bool radiation_reaction = true;  // 2.5PN: dissipative, so energy is no longer conserved
+    bool pn3 = true;
+};
+
+inline Vec3s three_pn_correction(const Vec3s& pos, const Vec3s& vel, const Doubles& masses,
+                                 const Doubles& radii,
+                                 const std::vector<int>& relativistic_bodies,
+                                 const PnTerms& terms = PnTerms{}) {
     // Apply isolated two-body PN terms per pair; cross-coupled many-body PN terms are omitted.
     const size_t n = pos.size();
     if (vel.size() != n || masses.size() != n || radii.size() != n)
-        throw std::invalid_argument("2.5PN gravity requires matching position, velocity, mass, and radius arrays");
+        throw std::invalid_argument("3PN gravity requires matching position, velocity, mass, and radius arrays");
 
     std::vector<unsigned char> included(n, 0);
     for (int body : relativistic_bodies) {
         if (body < 0 || static_cast<size_t>(body) >= n)
-            throw std::out_of_range("2.5PN gravity body index out of range");
+            throw std::out_of_range("3PN gravity body index out of range");
         if (included[static_cast<size_t>(body)])
-            throw std::invalid_argument("2.5PN gravity body indices must be unique");
+            throw std::invalid_argument("3PN gravity body indices must be unique");
         included[static_cast<size_t>(body)] = 1;
     }
 
     Vec3s correction(n);
     const double c = C_AU_PER_YEAR;
     const double c2 = c * c;
+    const double pi2 = PI * PI;
     for (size_t i = 0; i < relativistic_bodies.size(); ++i) {
         int a = relativistic_bodies[i];
         for (size_t j = i + 1; j < relativistic_bodies.size(); ++j) {
@@ -317,38 +350,70 @@ inline Vec3s two_point_five_pn_correction(const Vec3s& pos, const Vec3s& vel,
 
             double mass_sum = masses[a] + masses[b];
             if (!(masses[a] > 0.0) || !(masses[b] > 0.0) || !(mass_sum > 0.0))
-                throw std::invalid_argument("2.5PN gravity requires positive body masses");
+                throw std::invalid_argument("3PN gravity requires positive body masses");
 
-            Vec3 n = separation / distance;
+            Vec3 n_hat = separation / distance;
             Vec3 relative_velocity = vel[a] - vel[b];
-            double relative_speed2 = dot(relative_velocity, relative_velocity);
-            double radial_velocity = dot(n, relative_velocity);
-            double gamma = G * mass_sum / (distance * c2);
-            double v2 = relative_speed2 / c2;
-            double radial2 = radial_velocity * radial_velocity / c2;
-            double eta = masses[a] * masses[b] / (mass_sum * mass_sum);
-            double eta2 = eta * eta;
+            const double u = dot(n_hat, relative_velocity) / c;                    // rdot / c
+            const double w = dot(relative_velocity, relative_velocity) / c2;       // v^2 / c^2
+            const double g = G * mass_sum / (distance * c2);                       // G m / (r c^2)
+            const double eta = masses[a] * masses[b] / (mass_sum * mass_sum);
+            const double eta2 = eta * eta;
+            const double eta3 = eta2 * eta;
+            const double L = std::log(distance / PN_GAUGE_LENGTH_AU);              // ln(r / r0')
 
-            // Harmonic-coordinate two-body relative acceleration through 2.5PN.
-            double a1 = -(1.0 + 3.0 * eta) * v2 + 1.5 * eta * radial2 + (4.0 + 2.0 * eta) * gamma;
-            double b1 = (4.0 - 2.0 * eta) * radial_velocity / c;
-            double a2 = 0.75 * (12.0 + 29.0 * eta) * gamma * gamma +
-                        eta * (3.0 - 4.0 * eta) * v2 * v2 +
-                        1.875 * eta * (1.0 - 3.0 * eta) * radial2 * radial2 -
-                        1.5 * eta * (3.0 - 4.0 * eta) * v2 * radial2 -
-                        0.5 * eta * (13.0 - 4.0 * eta) * gamma * v2 -
-                        (2.0 + 25.0 * eta + 2.0 * eta2) * gamma * radial2;
-            double b2 = -0.5 * eta * (15.0 + 4.0 * eta) * v2 * radial_velocity / c +
-                        1.5 * eta * (3.0 + 2.0 * eta) * radial_velocity * radial_velocity *
-                            radial_velocity / c2 / c +
-                        0.5 * (4.0 + 41.0 * eta + 8.0 * eta2) * gamma * radial_velocity / c;
-            double a25 = -1.6 * eta * gamma * (radial_velocity / c) *
-                         (3.0 * v2 + (17.0 / 3.0) * gamma);
-            double b25 = 1.6 * eta * gamma * (v2 + 3.0 * gamma);
+            const double u2 = u * u, u3 = u2 * u, u4 = u2 * u2, u5 = u4 * u, u6 = u4 * u2;
+            const double w2 = w * w, w3 = w2 * w;
+            const double g2 = g * g, g3 = g2 * g;
+
+            double A = 0.0;  // post-Newtonian part of the radial coefficient
+            double B = 0.0;  // coefficient of v/c (already includes the factor u or g where needed)
+
+            if (terms.pn1) {
+                A += -1.5 * eta * u2 + (1.0 + 3.0 * eta) * w - (4.0 + 2.0 * eta) * g;
+                B += (-4.0 + 2.0 * eta) * u;
+            }
+
+            if (terms.pn2) {
+                A += eta * u4 * (15.0 / 8.0 - 45.0 / 8.0 * eta)
+                     + u2 * w * eta * (-4.5 + 6.0 * eta)
+                     + w2 * eta * (3.0 - 4.0 * eta)
+                     + g * (u2 * (-2.0 - 25.0 * eta - 2.0 * eta2) + w * eta * (-6.5 + 2.0 * eta))
+                     + g2 * (9.0 + 87.0 / 4.0 * eta);
+                B += u3 * eta * (4.5 + 3.0 * eta)
+                     + u * w * eta * (-7.5 - 2.0 * eta)
+                     + g * u * (2.0 + 41.0 / 2.0 * eta + 4.0 * eta2);
+            }
+
+            if (terms.radiation_reaction) {
+                A += -1.6 * eta * g * u * (3.0 * w + 17.0 / 3.0 * g);
+                B += 1.6 * eta * g * (w + 3.0 * g);
+            }
+
+            if (terms.pn3) {
+                A += u6 * eta * (-35.0 / 16.0 + 175.0 / 16.0 * eta - 175.0 / 16.0 * eta2)
+                     + u4 * w * eta * (15.0 / 2.0 - 135.0 / 4.0 * eta + 255.0 / 8.0 * eta2)
+                     + u2 * w2 * eta * (-15.0 / 2.0 + 237.0 / 8.0 * eta - 45.0 / 2.0 * eta2)
+                     + w3 * eta * (11.0 / 4.0 - 49.0 / 4.0 * eta + 13.0 * eta2)
+                     + g * eta * (u4 * (79.0 - 69.0 / 2.0 * eta - 30.0 * eta2)
+                                  + u2 * w * (-121.0 + 16.0 * eta + 20.0 * eta2)
+                                  + w2 * (75.0 / 4.0 + 8.0 * eta - 10.0 * eta2))
+                     + g2 * (u2 * (1.0 + eta * (32573.0 / 168.0 + 615.0 * pi2 / 64.0 - 110.0 * L)
+                                   + 11.0 / 8.0 * eta2 - 7.0 * eta3)
+                             + w * eta * (-26987.0 / 840.0 - 123.0 * pi2 / 64.0 + 22.0 * L + eta2))
+                     + g3 * (-16.0 + eta * (-41911.0 / 420.0 + 44.0 / 3.0 * PN_LAMBDA + 41.0 * pi2 / 16.0)
+                             - 71.0 / 2.0 * eta2);
+                B += u5 * eta * (-45.0 / 8.0 + 15.0 * eta + 15.0 / 4.0 * eta2)
+                     + u3 * w * eta * (12.0 - 111.0 / 4.0 * eta - 12.0 * eta2)
+                     + u * w2 * eta * (-65.0 / 8.0 + 19.0 * eta + 6.0 * eta2)
+                     + g * eta * (u3 * (329.0 / 6.0 + 59.0 / 2.0 * eta + 18.0 * eta2)
+                                  + u * w * (-15.0 - 27.0 * eta - 10.0 * eta2))
+                     + g2 * u * (-4.0 + eta * (-18169.0 / 840.0 - 123.0 * pi2 / 32.0 + 44.0 * L)
+                                 + 25.0 * eta2 + 8.0 * eta3);
+            }
 
             double pair_scale = -G * mass_sum / (distance * distance);
-            Vec3 pair_correction =
-                pair_scale * ((a1 + a2 + a25) * n + (b1 + b2 + b25) * (relative_velocity / c));
+            Vec3 pair_correction = pair_scale * (A * n_hat + B * (relative_velocity / c));
             correction[a] += pair_correction * (masses[b] / mass_sum);
             correction[b] -= pair_correction * (masses[a] / mass_sum);
         }
@@ -359,7 +424,7 @@ inline Vec3s two_point_five_pn_correction(const Vec3s& pos, const Vec3s& vel,
 inline Vec3s acceleration(const Vec3s& pos, const Vec3s& vel, const Doubles& masses,
                           const Doubles& radii, const std::vector<int>& relativistic_bodies,
                           const std::vector<unsigned char>* active_bodies = nullptr) {
-    // Newtonian gravity remains global; pairwise 2.5PN corrections are limited to the active system.
+    // Newtonian gravity remains global; pairwise 3PN corrections are limited to the active system.
     const size_t n = pos.size();
     Vec3s out(n);
     if (vel.size() != n || masses.size() != n || radii.size() != n ||
@@ -390,7 +455,7 @@ inline Vec3s acceleration(const Vec3s& pos, const Vec3s& vel, const Doubles& mas
     }
 
     if (!relativistic_bodies.empty()) {
-        Vec3s correction = two_point_five_pn_correction(pos, vel, masses, radii, relativistic_bodies);
+        Vec3s correction = three_pn_correction(pos, vel, masses, radii, relativistic_bodies);
         for (int body : relativistic_bodies) out[static_cast<size_t>(body)] += correction[static_cast<size_t>(body)];
     }
     return out;
