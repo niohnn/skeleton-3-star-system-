@@ -497,11 +497,23 @@ inline std::optional<Vec3s> step_verlet(Vec3s& pos, Vec3s& vel, double dt, const
     // Velocity Verlet (kick-drift-kick), with a predicted endpoint velocity for velocity-dependent forces.
     for (size_t i = 0; i < vel.size(); ++i) vel[i] += a_start[i] * (0.5 * dt);
     for (size_t i = 0; i < pos.size(); ++i) pos[i] += vel[i] * dt;
+
+    // 3PN and radiation-reaction terms depend on velocity. Iterate the implicit
+    // endpoint kick so the acceleration and the velocity it produces agree.
     Vec3s endpoint_velocity = vel;
-    for (size_t i = 0; i < endpoint_velocity.size(); ++i)
-        endpoint_velocity[i] += a_start[i] * (0.5 * dt);
-    Vec3s a_end = accel(pos, endpoint_velocity);
-    for (size_t i = 0; i < vel.size(); ++i) vel[i] += a_end[i] * (0.5 * dt);
+    Vec3s a_end = a_start;
+    for (int iteration = 0; iteration < 8; ++iteration) {
+        a_end = accel(pos, endpoint_velocity);
+        Vec3s corrected = vel;
+        for (size_t i = 0; i < corrected.size(); ++i)
+            corrected[i] += a_end[i] * (0.5 * dt);
+        double difference = 0.0;
+        for (size_t i = 0; i < corrected.size(); ++i)
+            difference = std::max(difference, norm(corrected[i] - endpoint_velocity[i]));
+        endpoint_velocity = corrected;
+        if (difference < 1e-12) break;
+    }
+    vel = endpoint_velocity;
     return a_end;
 }
 
@@ -509,7 +521,9 @@ inline std::optional<Vec3s> step_rk4(Vec3s& pos, Vec3s& vel, double dt, const Ve
                                      const AccelFn& accel) {
     // Classic Runge-Kutta: 4th order, but not symplectic -> slow secular energy drift.
     Vec3s x0 = pos, v0 = vel;
-    Vec3s k2x = v0, k2v = accel(x0 + (0.5 * dt) * v0, v0 + (0.5 * dt) * a_start);
+    Vec3s k1x = v0, k1v = a_start;
+    Vec3s k2x = v0 + (0.5 * dt) * k1v;
+    Vec3s k2v = accel(x0 + (0.5 * dt) * k1x, v0 + (0.5 * dt) * k1v);
     Vec3s k3x = v0 + (0.5 * dt) * k2v;
     Vec3s k3v = accel(x0 + (0.5 * dt) * k2x, v0 + (0.5 * dt) * k2v);
     Vec3s k4x = v0 + dt * k3v, k4v = accel(x0 + dt * k3x, v0 + dt * k3v);
@@ -569,6 +583,15 @@ inline Trajectory integrate(Vec3s pos, Vec3s vel, const Doubles& masses, const D
     //
     // Returns (times, positions, velocities) sampled every `record_every` steps, the
     // start included. `stop(pos, vel)` is checked at each sample and ends the run early.
+    if (!std::isfinite(dt) || dt <= 0.0)
+        throw std::invalid_argument("trajectory timestep must be finite and positive");
+    if (steps < 0)
+        throw std::invalid_argument("trajectory step count must be non-negative");
+    if (record_every <= 0)
+        throw std::invalid_argument("trajectory record_every must be positive");
+    if (pos.size() != vel.size() || pos.size() != masses.size() || pos.size() != radii.size())
+        throw std::invalid_argument("trajectory requires matching position, velocity, mass, and radius arrays");
+
     StepFn step = find_integrator(method);
     AccelFn accel = [&](const Vec3s& p, const Vec3s& v) {
         return acceleration(p, v, masses, radii, relativistic_bodies);

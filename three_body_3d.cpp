@@ -360,8 +360,12 @@ static const double GOLDEN_ANGLE = 2.399963229728653;
 // Circular orbits around the origin, spread by the golden angle and slightly inclined.
 static std::pair<Vec3s, Vec3s> circular_planet_orbits(const Doubles& radii, double central_mass_,
                                                       double inclination_step_deg = 2.0) {
+    if (!(central_mass_ > 0.0) || !std::isfinite(central_mass_))
+        throw std::invalid_argument("Circular orbit central mass must be finite and positive.");
     Vec3s pos, vel;
     for (size_t i = 0; i < radii.size(); ++i) {
+        if (!(radii[i] > 0.0) || !std::isfinite(radii[i]))
+            throw std::invalid_argument("Circular orbit radius must be finite and positive.");
         double angle = static_cast<double>(i) * GOLDEN_ANGLE;
         double inclination = (static_cast<double>(i) - 4.5) * inclination_step_deg * PI / 180.0;
         Vec3 radial{std::cos(angle), std::sin(angle) * std::cos(inclination),
@@ -911,9 +915,19 @@ static void update_body_physics(int body_index) {
     for (int i = lo; i < hi; ++i) {
         if (!body_active[i] || body_is_proxy[i]) continue;
         double volume_m3 = volumes_km3[i] * 1e9;
+        if (!(volume_m3 > 0.0) || !std::isfinite(volume_m3))
+            throw std::invalid_argument("Body volume must be finite and positive.");
+        if (!(masses[i] > 0.0) || !std::isfinite(masses[i]))
+            throw std::invalid_argument("Body mass must be finite and positive.");
         densities[i] = masses[i] * SOLAR_MASS_KG / volume_m3 / 1000.0;
         double radius_km = std::cbrt(3.0 * volumes_km3[i] / (4.0 * PI));
         collision_radii[i] = radius_km * 1000.0 / AU_METERS;
+        if (i < NUM_STARS)
+            body_visual_exaggeration[i] = body_reference_pixel_sizes[i] * REFERENCE_CAMERA_DISTANCE_AU /
+                                          (REFERENCE_PROJECTION_SCALE * HEIGHT * collision_radii[i]);
+        else
+            body_visual_exaggeration[i] = planet_sizes[i - NUM_STARS] * REFERENCE_CAMERA_DISTANCE_AU /
+                                          (REFERENCE_PROJECTION_SCALE * HEIGHT * collision_radii[i]);
     }
 }
 
