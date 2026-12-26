@@ -25,7 +25,7 @@
 #include <tuple>
 #include <utility>
 #include <vector>
-
+#include <chrono>
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
@@ -1190,7 +1190,7 @@ static void update_diagnostics(bool force = false) {
     if (!force && !diagnostics_rebaseline && now - last_diagnostics_update < DIAGNOSTICS_INTERVAL) return;
     last_diagnostics_update = now;
 
-    Conserved c = conserved_quantities(positions, velocities, masses);
+    Conserved c = conserved_quantities(positions, velocities, masses,collision_radii);
     if (diagnostics_rebaseline || !have_baseline) {
         baseline_energy = c.energy;
         baseline_angular_momentum = c.angular_momentum;

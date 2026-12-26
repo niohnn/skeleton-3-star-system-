@@ -290,7 +290,7 @@ inline std::vector<float> build_light_table(const Vec3s& pos, const Doubles& rad
 // ---------------------------------------------------------------------------
 // 3PN two-body correction.
 //
-// Source: Blanchet & Iyer, Class. Quantum Grav. 20, 755 (2003), eqs. (22)-(23),
+// Source: Blanchet & Iyer, Class. Quantum Grav. 20, 755 (2003), eqs. 3.9-3.10,
 // arXiv:gr-qc/0209089 -- relative acceleration of a binary in the centre-of-mass
 // frame, harmonic coordinates:
 //
@@ -444,7 +444,7 @@ inline Vec3s acceleration(const Vec3s& pos, const Vec3s& vel, const Doubles& mas
             double distance = norm(delta);
             bool valid = distance >= 1e-12;
             double safe_distance = std::max(distance, 1e-12);
-            double source_radius = std::max(radii[j], 1e-12);
+            double source_radius = std::max({radii[i], radii[j], 1e-12});
             double point_mass_factor = G * masses[j] / (safe_distance * safe_distance * safe_distance);
             double inside_sphere_factor = G * masses[j] / (source_radius * source_radius * source_radius);
             double factor = distance >= source_radius ? point_mass_factor : inside_sphere_factor;
@@ -629,10 +629,23 @@ struct Conserved {
     Vec3 momentum;
     Vec3 angular_momentum;
 };
+// Potential energy of one pair, the exact integral of the force in acceleration():
+//   d >= R: -G mi mj / d                      (point mass)
+//   d <  R: -G mi mj (3R^2 - d^2) / (2R^3)    (uniform sphere, linear force)
+inline double pair_potential(double mi, double mj, double distance, double pair_radius) {
+    double d = std::max(distance, 1e-12);
+    double R = std::max(pair_radius, 1e-12);
+    if (d >= R) return -G * mi * mj / d;
+    return -G * mi * mj * (3.0 * R * R - d * d) / (2.0 * R * R * R);
+}
 
-inline Conserved conserved_quantities(const Vec3s& pos, const Vec3s& vel, const Doubles& masses) {
+inline Conserved conserved_quantities(const Vec3s& pos, const Vec3s& vel, const Doubles& masses,
+                                      const Doubles& radii) {
     // Return total energy (M_sun AU^2/yr^2), linear and angular momentum vectors.
     const size_t n = masses.size();
+    if (pos.size() != n || vel.size() != n || radii.size() != n)
+        throw std::invalid_argument("conserved quantities require matching body arrays");
+
     double kinetic = 0.0;
     for (size_t i = 0; i < n; ++i) kinetic += masses[i] * dot(vel[i], vel[i]);
     kinetic *= 0.5;
@@ -640,8 +653,8 @@ inline Conserved conserved_quantities(const Vec3s& pos, const Vec3s& vel, const 
     double potential = 0.0;
     for (size_t i = 0; i < n; ++i)
         for (size_t j = i + 1; j < n; ++j)
-            potential += masses[i] * masses[j] / std::max(norm(pos[i] - pos[j]), 1e-12);
-    potential *= -G;
+            potential += pair_potential(masses[i], masses[j], norm(pos[i] - pos[j]),
+                                        std::max(radii[i], radii[j]));
 
     Vec3 momentum, angular;
     for (size_t i = 0; i < n; ++i) {
