@@ -1330,24 +1330,7 @@ static void apply_scenario(const std::string& name) {
     reset_simulation();
 }
 
-// Shrink displayed radii so no two spheres overlap, never below the physical radius.
-static Doubles limit_visual_overlap(const Vec3s& centers, const Doubles& radii, const Doubles& floor_radii,
-                                    double gap = 0.9) {
-    size_t n = centers.size();
-    Doubles out(n);
-    for (size_t i = 0; i < n; ++i) {
-        double body_scale = std::numeric_limits<double>::infinity();
-        for (size_t j = 0; j < n; ++j) {
-            if (i == j) continue;
-            double dist = norm(centers[i] - centers[j]);
-            double radius_sum = std::max(radii[i] + radii[j], 1e-30);
-            body_scale = std::min(body_scale, std::min(1.0, gap * dist / radius_sum));
-        }
-        if (n < 2) body_scale = 1.0;
-        out[i] = std::max(radii[i] * body_scale, floor_radii[i]);
-    }
-    return out;
-}
+
 
 // ============================================================
 // POSITION HISTORY (light delay and trails)
@@ -2526,7 +2509,10 @@ static void update_trails(const Vec3s& displayed_positions, const Doubles& displ
 static Vec3s camera_body_positions;
 static Doubles camera_body_radii;
 
+
+ 
 static bool mouse_down = false;  // left button pressed in the scene, not over the panel
+static bool right_mouse_down = false;  // right button pressed in the scene, not over the panel
 static double last_mouse_x = 0.0, last_mouse_y = 0.0, press_x = 0.0, press_y = 0.0;
 static double last_escape_press = -std::numeric_limits<double>::infinity();
 
@@ -2609,8 +2595,12 @@ static void toggle_follow_selected();
 static double follow_minimum_distance();
 
 static void sync_mouse_down(GLFWwindow* w) {
-    bool pressed = glfwGetMouseButton(w, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
-    mouse_down = pressed && !ui_wants_mouse();
+    bool capture = !ui_wants_mouse();
+    mouse_down = capture &&
+                 glfwGetMouseButton(w, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+    right_mouse_down = capture &&
+                       glfwGetMouseButton(w, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+
     glfwGetCursorPos(w, &last_mouse_x, &last_mouse_y);
 }
 
@@ -2646,26 +2636,38 @@ static int pick_body(double x, double y) {
 
 // Drag in the scene to look; a short click selects the body under the cursor.
 static void mouse_button_callback(GLFWwindow* w, int button, int action, int) {
-    if (button != GLFW_MOUSE_BUTTON_LEFT) return;
     double x, y;
     glfwGetCursorPos(w, &x, &y);
-    if (action == GLFW_PRESS) {
-        mouse_down = !ui_wants_mouse();
-        press_x = x;
-        press_y = y;
-    } else if (mouse_down) {
-        mouse_down = false;
-        if (std::hypot(x - press_x, y - press_y) < CLICK_PIXELS) select_body(pick_body(x, y));
+
+    if (button == GLFW_MOUSE_BUTTON_LEFT) {
+        if (action == GLFW_PRESS) {
+            mouse_down = !ui_wants_mouse();
+            press_x = x;
+            press_y = y;
+        } else if (action == GLFW_RELEASE && mouse_down) {
+            mouse_down = false;
+
+            if (std::hypot(x - press_x, y - press_y) < CLICK_PIXELS)
+                select_body(pick_body(x, y));
+        }
+    } else if (button == GLFW_MOUSE_BUTTON_RIGHT) {
+        if (action == GLFW_PRESS)
+            right_mouse_down = !ui_wants_mouse();
+        else if (action == GLFW_RELEASE)
+            right_mouse_down = false;
     }
+
     last_mouse_x = x;
     last_mouse_y = y;
 }
 
 static void window_focus_callback(GLFWwindow* w, int focused) {
-    if (focused)
+    if (focused) {
         sync_mouse_down(w);
-    else
+    } else {
         mouse_down = false;
+        right_mouse_down = false;
+    }
 }
 
 static void cursor_enter_callback(GLFWwindow* w, int entered) {
@@ -2693,12 +2695,30 @@ static void key_callback(GLFWwindow* w, int key, int, int action, int) {
     }
 }
 
+static double camera_navigation_scale();
+static void stop_following();
+static void move_camera_by(Vec3 displacement);
+
 static void cursor_position_callback(GLFWwindow*, double x, double y) {
+    double dx = x - last_mouse_x;
+    double dy = y - last_mouse_y;
+
     if (mouse_down) {
-        camera_yaw += (x - last_mouse_x) * MOUSE_SENSITIVITY;
-        camera_pitch -= (y - last_mouse_y) * MOUSE_SENSITIVITY;
+        // Left-drag: retain the existing camera rotation.
+        camera_yaw += dx * MOUSE_SENSITIVITY;
+        camera_pitch -= dy * MOUSE_SENSITIVITY;
         camera_pitch = std::clamp(camera_pitch, -1.5, 1.5);
+    } else if (right_mouse_down) {
+        // Right-drag: translate relative to the current camera orientation.
+        auto [forward, right, up] = camera_basis();
+
+        double scale = camera_navigation_scale();
+        Vec3 movement = right * (-dx * scale) + up * (dy * scale);
+
+        stop_following();
+        move_camera_by(movement);
     }
+
     last_mouse_x = x;
     last_mouse_y = y;
 }
@@ -2767,12 +2787,36 @@ static double follow_minimum_distance() {
     return 0.05;
 }
 
+static double camera_navigation_scale() {
+    double nearest_surface_distance = std::numeric_limits<double>::infinity();
+
+    int count = visible_body_count();
+    for (int i = 0; i < count; ++i) {
+        double distance = norm(camera_position - camera_body_positions[i]);
+        double surface_distance = distance - camera_body_radii[i];
+
+        nearest_surface_distance =
+            std::min(nearest_surface_distance, surface_distance);
+    }
+
+    if (!std::isfinite(nearest_surface_distance))
+        return 0.1;
+
+    return std::clamp(nearest_surface_distance * 0.08, 1e-5, 0.5);
+}
+
 static void scroll_callback(GLFWwindow*, double, double y_offset) {
     if (ui_wants_mouse()) return;
-    if (follow_mode == FollowMode::None)
-        move_camera_by(get_camera_forward() * y_offset * 0.5);
-    else
-        follow_distance = std::max(follow_distance * std::pow(0.85, y_offset), follow_minimum_distance());
+
+    if (follow_mode == FollowMode::None) {
+        double step = camera_navigation_scale();
+        move_camera_by(get_camera_forward() * y_offset * step);
+    } else {
+        follow_distance = std::max(
+            follow_distance * std::exp(-0.04 * y_offset),
+            follow_minimum_distance()
+        );
+    }
 }
 
 static Vec3 follow_target() {
@@ -3761,24 +3805,22 @@ static int advance_simulation() {
     return steps;
 }
 
-// Light-delayed positions and exaggerated, non-overlapping radii for rendering.
+
+// Light-delayed positions and exaggerated radii for rendering.
 static std::pair<Vec3s, Doubles> displayed_state() {
     Vec3s shown_positions = apparent_positions();
     Doubles shown_radii(NUM_BODIES);
+
     for (int i = 0; i < NUM_BODIES; ++i)
-        shown_radii[i] = collision_radii[i] * body_visual_exaggeration[i] * body_visual_scales[i];
+        shown_radii[i] =
+            collision_radii[i] * body_visual_exaggeration[i] * body_visual_scales[i];
+
     for (int i = 0; i < NUM_STARS; ++i)
         shown_radii[i] = star_should_render(i) ? shown_radii[i] * star_scale : 0.0;
-    for (int i = NUM_STARS; i < NUM_BODIES; ++i) shown_radii[i] *= planet_scale;
 
-    int count = visible_body_count();
-    Vec3s c(shown_positions.begin(), shown_positions.begin() + count);
-    Doubles r(shown_radii.begin(), shown_radii.begin() + count);
-    Doubles f(collision_radii.begin(), collision_radii.begin() + count);
-    for (int i = 0; i < count; ++i)
-        if (!body_active[i] || body_is_proxy[i] || (i < NUM_STARS && !star_should_render(i))) f[i] = 0.0;
-    Doubles limited = limit_visual_overlap(c, r, f);
-    std::copy(limited.begin(), limited.end(), shown_radii.begin());
+    for (int i = NUM_STARS; i < NUM_BODIES; ++i)
+        shown_radii[i] *= planet_scale;
+
     return {shown_positions, shown_radii};
 }
 

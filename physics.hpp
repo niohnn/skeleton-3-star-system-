@@ -193,28 +193,187 @@ inline std::vector<int> shadow_casters(const Vec3s& pos, const Doubles& radii, i
     return out;
 }
 
+// Fraction of a finite source disk covered by an occluding disk.
+// All radii are angular radii in radians.
+inline double disk_overlap_fraction(double source_angle,
+                                    double occluder_angle,
+                                    double separation) {
+    const double r = source_angle;
+    const double R = occluder_angle;
+    const double d = separation;
+
+    if (!(r > 0.0)) return 0.0;
+
+    // No overlap.
+    if (d >= r + R) return 0.0;
+
+    // Occluder completely covers the source.
+    if (R >= d + r) return 1.0;
+
+    // Source completely covers the occluder.
+    if (r >= d + R) return (R * R) / (r * r);
+
+    // Partial overlap of two disks.
+    const double r2 = r * r;
+    const double R2 = R * R;
+    const double d2 = d * d;
+
+    const double a = std::acos(std::clamp(
+        (d2 + r2 - R2) / (2.0 * d * r), -1.0, 1.0));
+
+    const double b = std::acos(std::clamp(
+        (d2 + R2 - r2) / (2.0 * d * R), -1.0, 1.0));
+
+    const double area =
+        r2 * a + R2 * b -
+        0.5 * std::sqrt(std::max(
+            0.0,
+            (-d + r + R) * (d + r - R) *
+            (d - r + R) * (d + r + R)));
+
+    return std::clamp(area / (PI * r2), 0.0, 1.0);
+}
+
+
+// Visibility of a finite spherical source as seen from a receiver.
+// Checks every body between receiver and source.
+inline double body_visibility(const Vec3s& pos,
+                              const Doubles& radii,
+                              int source,
+                              int receiver,
+                              int count) {
+    Vec3 to_source = pos[source] - pos[receiver];
+    double source_distance2 = dot(to_source, to_source);
+
+    if (source_distance2 <= 1e-30) return 0.0;
+
+    double source_distance = std::sqrt(source_distance2);
+    Vec3 source_dir = to_source / source_distance;
+
+    // Angular radius of the finite source disk.
+    double source_angle = std::asin(std::clamp(
+        radii[source] / source_distance, 0.0, 1.0));
+
+    if (!(source_angle > 0.0)) return 1.0;
+
+    double visibility = 1.0;
+
+    for (int j = 0; j < count; ++j) {
+        if (j == source || j == receiver || !(radii[j] > 0.0))
+            continue;
+
+        Vec3 to_occluder = pos[j] - pos[receiver];
+        double distance2 = dot(to_occluder, to_occluder);
+
+        if (distance2 <= 1e-30) return 0.0;
+
+        double distance = std::sqrt(distance2);
+
+        // Only bodies between receiver and source can block the path.
+        double t = dot(to_occluder, to_source) / source_distance2;
+
+        if (t <= 0.0 || t >= 1.0)
+            continue;
+
+        // Angular radius and angular separation of the occluder.
+        double occluder_angle = std::asin(std::clamp(
+            radii[j] / distance, 0.0, 1.0));
+
+        Vec3 occluder_dir = to_occluder / distance;
+
+        double separation = std::acos(std::clamp(
+            dot(source_dir, occluder_dir), -1.0, 1.0));
+
+        double covered = disk_overlap_fraction(
+            source_angle, occluder_angle, separation);
+
+        visibility *= (1.0 - covered);
+
+        if (visibility <= 1e-8)
+            return 0.0;
+    }
+
+    return std::clamp(visibility, 0.0, 1.0);
+}
+
 // Brightness of a Lambert sphere at phase angle alpha, relative to full phase.
 inline double lambert_phase(double alpha) {
     return (std::sin(alpha) + (PI - alpha) * std::cos(alpha)) / PI;
 }
 
-// Starlight that body `source` reflects (as a Lambert sphere) onto the centre of `receiver`.
-inline Rgb3 reflected_irradiance(const Vec3s& pos, const Doubles& radii, double albedo, int source,
-                                 int receiver, const Doubles& star_luminosities,
-                                 const std::vector<Rgb3>& star_colours) {
+
+
+// Starlight reflected by body `source` onto body `receiver`.
+// Accounts for eclipses on both the incoming and outgoing light paths.
+inline Rgb3 reflected_irradiance(
+    const Vec3s& pos,
+    const Doubles& radii,
+    double albedo,
+    int source,
+    int receiver,
+    const Doubles& star_luminosities,
+    const std::vector<Rgb3>& star_colours,
+    int count) {
+
     Vec3 to_receiver = pos[receiver] - pos[source];
-    double receiver_distance2 = std::max(dot(to_receiver, to_receiver), 1e-30);
-    Vec3 receiver_dir = to_receiver / std::sqrt(receiver_distance2);
-    double scale = 2.0 * albedo / 3.0 * radii[source] * radii[source] / receiver_distance2;
+
+    double receiver_distance2 = std::max(
+        dot(to_receiver, to_receiver), 1e-30);
+
+    Vec3 receiver_dir =
+        to_receiver / std::sqrt(receiver_distance2);
+
+    double scale =
+        2.0 * albedo / 3.0 *
+        radii[source] * radii[source] /
+        receiver_distance2;
+
+    // Outgoing visibility: reflected light from source to receiver.
+    double outgoing_visibility = body_visibility(
+        pos, radii, source, receiver, count);
+
+    if (outgoing_visibility <= 1e-8)
+        return Rgb3{};
+
     Rgb3 out{};
+
     for (size_t s = 0; s < star_luminosities.size(); ++s) {
+        if (!(star_luminosities[s] > 0.0))
+            continue;
+
         Vec3 to_star = pos[s] - pos[source];
-        double star_distance2 = std::max(dot(to_star, to_star), 1e-30);
-        Vec3 star_dir = to_star / std::sqrt(star_distance2);
-        double phase = lambert_phase(std::acos(std::clamp(dot(star_dir, receiver_dir), -1.0, 1.0)));
-        double irradiance = phase * star_luminosities[s] / star_distance2 * scale;
-        for (int c = 0; c < 3; ++c) out[c] += irradiance * star_colours[s][c];
+
+        double star_distance2 = std::max(
+            dot(to_star, to_star), 1e-30);
+
+        Vec3 star_dir =
+            to_star / std::sqrt(star_distance2);
+
+        // Lambert sphere phase angle.
+        double phase = lambert_phase(std::acos(std::clamp(
+            dot(star_dir, receiver_dir), -1.0, 1.0)));
+
+        if (!(phase > 0.0))
+            continue;
+
+        // Incoming visibility: star light reaching the reflector.
+        double incoming_visibility = body_visibility(
+            pos, radii, static_cast<int>(s), source, count);
+
+        if (incoming_visibility <= 1e-8)
+            continue;
+
+        double irradiance =
+            phase *
+            star_luminosities[s] / star_distance2 *
+            scale *
+            incoming_visibility *
+            outgoing_visibility;
+
+        for (int c = 0; c < 3; ++c)
+            out[c] += irradiance * star_colours[s][c];
     }
+
     return out;
 }
 
@@ -270,8 +429,9 @@ inline std::vector<float> build_light_table(const Vec3s& pos, const Doubles& rad
         Doubles brightness(count, 0.0);
         for (int j = 0; j < count; ++j) {
             if (j == r || !((*albedos)[j] > 0.0)) continue;
-            bounce[j] = reflected_irradiance(pos, radii, (*albedos)[j], j, r, star_luminosities, star_colours);
-            brightness[j] = luma(bounce[j]);
+          bounce[j] = reflected_irradiance(
+              pos, radii, (*albedos)[j], j, r,
+              star_luminosities, star_colours, count);  
         }
         std::vector<int> sources = strongest(brightness, BOUNCES_PER_RECEIVER);
         for (size_t b = 0; b < sources.size(); ++b) {
