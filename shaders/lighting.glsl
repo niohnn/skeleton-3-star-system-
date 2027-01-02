@@ -85,10 +85,11 @@ vec3 bounce_irradiance(vec3 p, vec3 n, int receiver) {
         vec4 sphere = body_sphere(int(source.x));
         vec3 to_source = sphere.xyz - p;
         float distance2 = dot(to_source, to_source);
+        if (distance2 <= 1e-12) continue;
         vec3 at_centre = table_texel(receiver, 14 + 2 * b).rgb;
         vec3 receiver_centre = body_sphere(receiver).xyz;
         vec3 centre_offset = sphere.xyz - receiver_centre;
-        float falloff = dot(centre_offset, centre_offset) / max(distance2, 1e-12);
+        float falloff = dot(centre_offset, centre_offset) / distance2;
         total += at_centre * falloff * max(dot(n, to_source * inversesqrt(distance2)), 0.0);
     }
     return total;

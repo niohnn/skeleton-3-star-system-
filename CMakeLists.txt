@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.16)
 project(threebody LANGUAGES C CXX)
 
+include(CTest)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -45,6 +47,20 @@ foreach(config ${CMAKE_CONFIGURATION_TYPES})
     string(TOUPPER ${config} config)
     set_target_properties(threebody PROPERTIES RUNTIME_OUTPUT_DIRECTORY_${config} ${CMAKE_BINARY_DIR}/bin)
 endforeach()
+
+if(BUILD_TESTING)
+    add_executable(collision_tests tests/collision_tests.cpp)
+    target_include_directories(collision_tests PRIVATE ${PROJECT_SOURCE_DIR})
+    add_test(NAME collision_tests COMMAND collision_tests)
+
+    add_executable(hydrodynamics_tests tests/hydrodynamics_tests.cpp)
+    target_include_directories(hydrodynamics_tests PRIVATE ${PROJECT_SOURCE_DIR})
+    add_test(NAME hydrodynamics_tests COMMAND hydrodynamics_tests)
+
+    add_executable(lighting_tests tests/lighting_tests.cpp)
+    target_include_directories(lighting_tests PRIVATE ${PROJECT_SOURCE_DIR})
+    add_test(NAME lighting_tests COMMAND lighting_tests)
+endif()
 
 # OpenMP parallelises the O(N^2) loops when the compiler has it; the program runs without.
 if(MSVC)

@@ -50,6 +50,56 @@ inline Vec3 cross(Vec3 a, Vec3 b) {
 }
 inline double norm(Vec3 a) { return std::sqrt(dot(a, a)); }
 
+struct PreimpactCollisionApproach {
+    Vec3 first_position;
+    Vec3 second_position;
+    Vec3 first_velocity;
+    Vec3 second_velocity;
+};
+
+// Set up a radial encounter whose two-body Newtonian contact speed is prescribed.
+inline PreimpactCollisionApproach preimpact_collision_approach(
+    Vec3 center_of_mass, Vec3 center_of_mass_velocity, double first_mass, double second_mass,
+    double first_radius, double second_radius, Vec3 approach_axis = {0.0, 0.0, 1.0},
+    double separation_in_contact_radii = 2.2, double contact_speed_in_escape_speeds = 1.2) {
+    const double axis_length = norm(approach_axis);
+    const double total_mass = first_mass + second_mass;
+    const double contact_radius = first_radius + second_radius;
+    if (!std::isfinite(axis_length) || !(axis_length > 0.0) ||
+        !std::isfinite(center_of_mass.x) || !std::isfinite(center_of_mass.y) ||
+        !std::isfinite(center_of_mass.z) || !std::isfinite(center_of_mass_velocity.x) ||
+        !std::isfinite(center_of_mass_velocity.y) || !std::isfinite(center_of_mass_velocity.z) ||
+        !(first_mass > 0.0) || !(second_mass > 0.0) || !std::isfinite(total_mass) ||
+        !(first_radius > 0.0) || !(second_radius > 0.0) || !std::isfinite(contact_radius) ||
+        !(separation_in_contact_radii > 1.0) || !std::isfinite(separation_in_contact_radii) ||
+        !(contact_speed_in_escape_speeds > 0.0) || !std::isfinite(contact_speed_in_escape_speeds)) {
+        throw std::invalid_argument("Pre-impact collision parameters must be finite and positive.");
+    }
+
+    const double start_distance = separation_in_contact_radii * contact_radius;
+    const double escape_speed_squared = 2.0 * G * total_mass / contact_radius;
+    const double contact_speed_squared =
+        contact_speed_in_escape_speeds * contact_speed_in_escape_speeds * escape_speed_squared;
+    const double gravitational_speed_gain =
+        2.0 * G * total_mass * (1.0 / contact_radius - 1.0 / start_distance);
+    const double start_speed_squared = contact_speed_squared - gravitational_speed_gain;
+    if (!(start_speed_squared > 0.0) || !std::isfinite(start_speed_squared)) {
+        throw std::invalid_argument("Requested contact speed cannot be reached from the chosen separation.");
+    }
+
+    const Vec3 axis = approach_axis / axis_length;
+    const double first_fraction = first_mass / total_mass;
+    const double second_fraction = second_mass / total_mass;
+    const Vec3 separation = axis * start_distance;
+    const Vec3 relative_velocity = axis * std::sqrt(start_speed_squared);
+    return {
+        center_of_mass - separation * second_fraction,
+        center_of_mass + separation * first_fraction,
+        center_of_mass_velocity + relative_velocity * second_fraction,
+        center_of_mass_velocity - relative_velocity * first_fraction,
+    };
+}
+
 using Vec3s = std::vector<Vec3>;
 using Doubles = std::vector<double>;
 
@@ -423,23 +473,43 @@ inline std::vector<float> build_light_table(const Vec3s& pos, const Doubles& rad
         }
     }
 
-    if (albedos == nullptr) return table;
-    for (int r = n_stars; r < count; ++r) {
-        std::vector<Rgb3> bounce(count, Rgb3{});
-        Doubles brightness(count, 0.0);
-        for (int j = 0; j < count; ++j) {
-            if (j == r || !((*albedos)[j] > 0.0)) continue;
-          bounce[j] = reflected_irradiance(
-              pos, radii, (*albedos)[j], j, r,
-              star_luminosities, star_colours, count);  
-        }
-        std::vector<int> sources = strongest(brightness, BOUNCES_PER_RECEIVER);
-        for (size_t b = 0; b < sources.size(); ++b) {
-            texel(r, BOUNCE_SLOT_TEXEL + 2 * static_cast<int>(b))[0] = static_cast<float>(sources[b]);
-            float* irradiance = texel(r, BOUNCE_SLOT_TEXEL + 2 * static_cast<int>(b) + 1);
-            for (int c = 0; c < 3; ++c) irradiance[c] = static_cast<float>(bounce[sources[b]][c]);
-        }
+    if (albedos == nullptr)
+    return table;
+
+// Every non-star body can receive reflected light.
+// Star bodies occupy slots [0, n_stars).
+for (int r = n_stars; r < count; ++r) {
+    std::vector<Rgb3> bounce(count, Rgb3{});
+    Doubles brightness(count, 0.0);
+
+    for (int j = n_stars; j < count; ++j) {
+        if (j == r || !((*albedos)[j] > 0.0))
+            continue;
+
+        bounce[j] = reflected_irradiance(
+            pos, radii, (*albedos)[j], j, r,
+            star_luminosities, star_colours, count);
+
+        // Rank sources by the luminance of their reflected irradiance.
+        brightness[j] = luma(bounce[j]);
     }
+
+    std::vector<int> sources =
+        strongest(brightness, BOUNCES_PER_RECEIVER);
+
+    for (size_t b = 0; b < sources.size(); ++b) {
+        int source = sources[b];
+
+        texel(r, BOUNCE_SLOT_TEXEL + 2 * static_cast<int>(b))[0] =
+            static_cast<float>(source);
+
+        float* irradiance =
+            texel(r, BOUNCE_SLOT_TEXEL + 2 * static_cast<int>(b) + 1);
+
+        for (int c = 0; c < 3; ++c)
+            irradiance[c] = static_cast<float>(bounce[source][c]);
+    }
+}
     return table;
 }
 
@@ -824,13 +894,143 @@ inline Conserved conserved_quantities(const Vec3s& pos, const Vec3s& vel, const 
     return {kinetic + potential, momentum, angular};
 }
 
-inline std::optional<std::pair<int, int>> detect_collision(const Vec3s& pos, const Vec3s& previous_pos,
-                                                           const Doubles& radii,
-                                                           const std::vector<unsigned char>* active_bodies = nullptr,
-                                                           const std::vector<unsigned char>* proxy_bodies = nullptr) {
-    // First pair (i, j) whose spheres touch while moving linearly from previous_pos to pos.
+struct CollisionEvent {
+    int first, second;
+    double time_fraction;
+    double impact_parameter;
+    double impact_angle;
+    Vec3 relative_velocity;
+};
+
+enum class CollisionOutcome { Merge, HitAndRun, Fragmentation, Vaporization };
+enum class CollisionMaterial { Rocky, Gas, Stellar };
+
+inline double collision_disruption_scale(CollisionMaterial first, CollisionMaterial second) {
+    // Approximate Q* multipliers: gaseous bodies are easier to strip; stars are strongly bound.
+    if (first == CollisionMaterial::Stellar || second == CollisionMaterial::Stellar) return 8.0;
+    if (first == CollisionMaterial::Gas && second == CollisionMaterial::Gas) return 0.45;
+    if (first == CollisionMaterial::Gas || second == CollisionMaterial::Gas) return 0.72;
+    return 1.0;
+}
+
+struct CollisionAssessment {
+    CollisionOutcome outcome;
+    double specific_energy;
+    double disruption_energy;
+    double energy_ratio;
+    double largest_remnant_fraction;
+    double vaporized_fraction;
+    int debris_count;
+};
+
+// Uses a simple gravity-regime Q_R/Q* proxy; thresholds are approximate, not a calibrated hydrocode law.
+inline CollisionAssessment assess_collision(double first_mass, double second_mass, double first_radius,
+                                             double second_radius, double relative_speed,
+                                             double impact_parameter, double disruption_scale = 1.0) {
+    if (!(first_mass > 0.0) || !std::isfinite(first_mass) || !(second_mass > 0.0) ||
+        !std::isfinite(second_mass) || !(first_radius > 0.0) || !std::isfinite(first_radius) ||
+        !(second_radius > 0.0) || !std::isfinite(second_radius) || !(relative_speed >= 0.0) ||
+        !std::isfinite(relative_speed) || !std::isfinite(impact_parameter) ||
+        impact_parameter < 0.0 || impact_parameter > 1.0 || !(disruption_scale > 0.0) ||
+        !std::isfinite(disruption_scale))
+        throw std::invalid_argument("collision assessment requires finite positive masses and radii");
+
+    const double total_mass = first_mass + second_mass;
+    const double reduced_mass = first_mass * second_mass / total_mass;
+    const double specific_energy = 0.5 * reduced_mass / total_mass * relative_speed * relative_speed;
+    const double disruption_energy = disruption_scale * G * total_mass / (first_radius + second_radius);
+    const double energy_ratio = specific_energy / disruption_energy;
+    if (!std::isfinite(specific_energy) || !std::isfinite(disruption_energy) || !(disruption_energy > 0.0) ||
+        !std::isfinite(energy_ratio))
+        throw std::invalid_argument("collision energy is outside the supported numeric range");
+
+    CollisionOutcome outcome = CollisionOutcome::Merge;
+    if (energy_ratio >= 0.25 && impact_parameter >= 0.72 && energy_ratio < 3.0)
+        outcome = CollisionOutcome::HitAndRun;
+    else if (energy_ratio >= 0.25)
+        outcome = energy_ratio >= 4.0 ? CollisionOutcome::Vaporization : CollisionOutcome::Fragmentation;
+
+    const double largest_remnant_fraction =
+        outcome == CollisionOutcome::Fragmentation || outcome == CollisionOutcome::Vaporization
+            ? std::clamp(0.5 * std::pow(1.0 / energy_ratio, 0.5), 0.08, 0.95)
+            : 1.0;
+    const double vaporized_fraction =
+        outcome == CollisionOutcome::Vaporization ? std::clamp((energy_ratio - 3.0) / 8.0, 0.0, 0.75) : 0.0;
+    const int debris_count =
+        outcome == CollisionOutcome::Fragmentation || outcome == CollisionOutcome::Vaporization
+            ? 8 + static_cast<int>(std::floor(2.0 * std::sqrt(std::min(energy_ratio, 16.0))))
+            : 0;
+    return {outcome, specific_energy, disruption_energy, energy_ratio, largest_remnant_fraction,
+            vaporized_fraction, debris_count};
+}
+
+struct PairVelocity {
+    Vec3 first;
+    Vec3 second;
+};
+
+inline PairVelocity hit_and_run_response(double first_mass, double second_mass, Vec3 first_velocity,
+                                         Vec3 second_velocity, Vec3 contact_normal, double restitution) {
+    if (!(first_mass > 0.0) || !(second_mass > 0.0) || !(restitution >= 0.0 && restitution <= 1.0))
+        throw std::invalid_argument("hit-and-run response requires positive masses and restitution in [0, 1]");
+    const double normal_length = norm(contact_normal);
+    if (!(normal_length > 0.0) || !std::isfinite(normal_length))
+        throw std::invalid_argument("hit-and-run response requires a finite contact normal");
+    const Vec3 normal = contact_normal / normal_length;
+    const double incoming_normal_speed = dot(first_velocity - second_velocity, normal);
+    if (incoming_normal_speed >= 0.0) return {first_velocity, second_velocity};
+    const double impulse = -(1.0 + restitution) * incoming_normal_speed /
+                           (1.0 / first_mass + 1.0 / second_mass);
+    return {first_velocity + normal * (impulse / first_mass),
+            second_velocity - normal * (impulse / second_mass)};
+}
+
+struct FragmentKinematics {
+    Vec3 remnant_offset;
+    Vec3 remnant_velocity_offset;
+    double velocity_scale;
+    Vec3 orbital_angular_momentum;
+};
+
+inline FragmentKinematics conserve_fragment_kinematics(double remnant_mass, const Doubles& fragment_masses,
+                                                        const Vec3s& offsets, const Vec3s& velocity_offsets,
+                                                        double available_kinetic_energy) {
+    if (!(remnant_mass > 0.0) || !(available_kinetic_energy >= 0.0) ||
+        !std::isfinite(available_kinetic_energy) ||
+        fragment_masses.empty() || fragment_masses.size() != offsets.size() ||
+        fragment_masses.size() != velocity_offsets.size())
+        throw std::invalid_argument("fragment kinematics requires matching nonempty fragments and positive mass");
+    Vec3 weighted_offset, weighted_velocity;
+    for (size_t i = 0; i < fragment_masses.size(); ++i) {
+        if (!(fragment_masses[i] > 0.0))
+            throw std::invalid_argument("fragment masses must be positive");
+        weighted_offset += fragment_masses[i] * offsets[i];
+        weighted_velocity += fragment_masses[i] * velocity_offsets[i];
+    }
+
+    const Vec3 remnant_offset = -weighted_offset / remnant_mass;
+    const Vec3 remnant_velocity_offset = -weighted_velocity / remnant_mass;
+    double kinetic_energy = 0.5 * remnant_mass * dot(remnant_velocity_offset, remnant_velocity_offset);
+    for (size_t i = 0; i < fragment_masses.size(); ++i)
+        kinetic_energy += 0.5 * fragment_masses[i] * dot(velocity_offsets[i], velocity_offsets[i]);
+    const double velocity_scale =
+        kinetic_energy > available_kinetic_energy && kinetic_energy > 0.0
+            ? std::sqrt(available_kinetic_energy / kinetic_energy)
+            : 1.0;
+
+    Vec3 angular_momentum = remnant_mass * cross(remnant_offset, velocity_scale * remnant_velocity_offset);
+    for (size_t i = 0; i < fragment_masses.size(); ++i)
+        angular_momentum += fragment_masses[i] * cross(offsets[i], velocity_scale * velocity_offsets[i]);
+    return {remnant_offset, remnant_velocity_offset, velocity_scale, angular_momentum};
+}
+
+inline std::optional<CollisionEvent> detect_collision_event(
+    const Vec3s& pos, const Vec3s& previous_pos, const Vec3s& vel, const Vec3s& previous_vel,
+    const Doubles& radii, const std::vector<unsigned char>* active_bodies = nullptr,
+    const std::vector<unsigned char>* proxy_bodies = nullptr) {
+    // Swept-sphere contact along each relative linear segment; return the earliest event.
     const size_t n = pos.size();
-    if (previous_pos.size() != n || radii.size() != n ||
+    if (previous_pos.size() != n || vel.size() != n || previous_vel.size() != n || radii.size() != n ||
         (active_bodies && active_bodies->size() != n) || (proxy_bodies && proxy_bodies->size() != n))
         throw std::invalid_argument("collision detection requires matching body arrays");
     Doubles step_lengths(n);
@@ -853,22 +1053,52 @@ inline std::optional<std::pair<int, int>> detect_collision(const Vec3s& pos, con
         }
     if (min_gap > 1e-9) return std::nullopt;
 
+    std::optional<CollisionEvent> earliest;
     for (size_t i = 0; i < n; ++i)
         for (size_t j = i + 1; j < n; ++j) {
             if ((active_bodies && !(*active_bodies)[i]) || (active_bodies && !(*active_bodies)[j]) ||
                 (proxy_bodies && (*proxy_bodies)[i]) || (proxy_bodies && (*proxy_bodies)[j]))
                 continue;
+            const double combined_radius = radii[i] + radii[j];
+            if (!(combined_radius > 0.0)) continue;
             Vec3 offset = previous_pos[i] - previous_pos[j];
             Vec3 motion = (pos[i] - previous_pos[i]) - (pos[j] - previous_pos[j]);
             double motion_squared = dot(motion, motion);
-            double closest_time = 0.0;
-            if (motion_squared > 1e-20)
-                closest_time = std::clamp(-dot(offset, motion) / motion_squared, 0.0, 1.0);
-            double distance = norm(offset + closest_time * motion);
-            if (distance <= radii[i] + radii[j])
-                return std::make_pair(static_cast<int>(i), static_cast<int>(j));
+            const double c = dot(offset, offset) - combined_radius * combined_radius;
+            double contact_time = 0.0;
+            if (c > 0.0) {
+                if (motion_squared <= 1e-20) continue;
+                const double b = 2.0 * dot(offset, motion);
+                const double discriminant = b * b - 4.0 * motion_squared * c;
+                if (discriminant < 0.0) continue;
+                contact_time = (-b - std::sqrt(discriminant)) / (2.0 * motion_squared);
+                if (contact_time < 0.0 || contact_time > 1.0) continue;
+            }
+
+            if (earliest && contact_time >= earliest->time_fraction) continue;
+            double closest_time = motion_squared > 1e-20
+                                      ? std::clamp(-dot(offset, motion) / motion_squared, 0.0, 1.0)
+                                      : 0.0;
+            double impact_parameter =
+                std::clamp(norm(offset + closest_time * motion) / combined_radius, 0.0, 1.0);
+            Vec3 relative_velocity =
+                (previous_vel[i] + contact_time * (vel[i] - previous_vel[i])) -
+                (previous_vel[j] + contact_time * (vel[j] - previous_vel[j]));
+            earliest = CollisionEvent{static_cast<int>(i), static_cast<int>(j), contact_time,
+                                      impact_parameter, std::asin(impact_parameter), relative_velocity};
         }
-    return std::nullopt;
+    return earliest;
+}
+
+inline std::optional<std::pair<int, int>> detect_collision(
+    const Vec3s& pos, const Vec3s& previous_pos, const Doubles& radii,
+    const std::vector<unsigned char>* active_bodies = nullptr,
+    const std::vector<unsigned char>* proxy_bodies = nullptr) {
+    Vec3s stationary_velocities(pos.size());
+    auto event = detect_collision_event(pos, previous_pos, stationary_velocities, stationary_velocities, radii,
+                                        active_bodies, proxy_bodies);
+    if (!event) return std::nullopt;
+    return std::make_pair(event->first, event->second);
 }
 
 // ============================================================

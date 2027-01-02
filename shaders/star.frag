@@ -10,6 +10,8 @@ in vec3 surface_coordinates;
 flat in float body_seed;
 flat in vec3 body_rotation_axis;
 flat in float star_radius;
+flat in float impact_strength;
+flat in float impact_heat;
 flat in int body_index;
 
 uniform vec4 star_lights[MAX_STAR_LIGHTS];         // centre xyz, luminosity (L_sun)
@@ -124,5 +126,12 @@ void main() {
     vec3 n = normalize(world_normal);
     vec3 view_dir = normalize(camera_position - world_position);
     float mu = max(dot(n, view_dir), 0.0);
-    frag_color = vec4(star_radiance(normalize(surface_coordinates), body_rotation_axis, mu), -1.0);
+    vec3 surface = star_radiance(normalize(surface_coordinates), body_rotation_axis, mu);
+    float turbulent_glow = 0.6 + 0.4 * fbm3(surface_coordinates * 22.0 + vec3(body_seed + time * 0.12));
+    turbulent_glow *= 0.75 + 0.25 * sin(time * 16.0 + body_seed);
+    vec3 plasma = mix(vec3(0.90, 0.055, 0.008), vec3(1.0, 0.42, 0.08),
+                      smoothstep(0.25, 0.85, impact_heat));
+    float source_surface = star_lights[body_index].w / (PI * star_radius * star_radius);
+    surface += plasma * source_surface * impact_strength * impact_heat * turbulent_glow * 0.55;
+    frag_color = vec4(surface, -1.0);
 }

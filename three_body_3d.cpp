@@ -31,6 +31,7 @@
 #include "imgui_impl_opengl3.h"
 #include "implot.h"
 #include "physics.hpp"
+#include "hydrodynamics.hpp"
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -152,7 +153,7 @@ static double DT = 0.00001;
 static const int STEPS_PER_FRAME = 10;
 static const int TRAIL_LENGTH = 7200;
 static const int HISTORY_TRIM_BATCH = 128;
-static const double TRAIL_UPDATE_INTERVAL = 0.025;
+static const double TRAIL_UPDATE_INTERVAL = 0.01;
 
 static const double FOV_DEGREES = 60.0;
 static const Vec3 WORLD_UP{0.0, 1.0, 0.0};
@@ -160,6 +161,7 @@ static const int MAX_STAR_LIGHTS = 32;
 static const int NUM_NEBULAE = 32;
 static const int HDR_SAMPLES = 4;
 static const double REFERENCE_EXPOSURE = 1.8;  // a sunlit Lambert surface at 1 AU lands near middle grey
+static const double STELLAR_LIGHT_GAIN = 4.0;  // render-only gain; physical stellar luminosities are unchanged
 static const float EXPOSURE_RANGE[2] = {1.0f / 1024.0f, 4.0f};  // metered limits, relative to the reference
 static const double EXPOSURE_ADAPT_SECONDS = 0.5;
 static const int BLOOM_LEVELS = 6;
@@ -186,8 +188,7 @@ static const double CHROMOSPHERE_BRIGHTNESS = 5e-3;  // of the disk, at the limb
 // Simulation controls
 static bool paused = false;
 static double time_scale = 1.0;
-static double star_scale = 1.0;
-static double planet_scale = 1.0;
+static double simulation_step_accumulator = 0.0;
 static bool show_planets = true;
 static bool show_trails = true;
 static bool show_shadows = true;
@@ -268,12 +269,59 @@ static std::string LABEL_VERTEX_SHADER, LABEL_FRAGMENT_SHADER, POINT_VERTEX_SHAD
     BODY_FRAGMENT_SHADER, STAR_VERTEX_SHADER, STAR_FRAGMENT_SHADER, FULLSCREEN_VERTEX_SHADER,
     NEBULA_FRAGMENT_SHADER, ATMOSPHERE_VERTEX_SHADER, ATMOSPHERE_FRAGMENT_SHADER, TONEMAP_FRAGMENT_SHADER,
     BLOOM_DOWN_FRAGMENT_SHADER, BLOOM_UP_FRAGMENT_SHADER, METER_FRAGMENT_SHADER, EXPOSURE_FRAGMENT_SHADER,
-    GLARE_VERTEX_SHADER, GLARE_FRAGMENT_SHADER, CORONA_VERTEX_SHADER, CORONA_FRAGMENT_SHADER;
+    GLARE_VERTEX_SHADER, GLARE_FRAGMENT_SHADER, CORONA_VERTEX_SHADER, CORONA_FRAGMENT_SHADER,
+    DEBRIS_VERTEX_SHADER, DEBRIS_FRAGMENT_SHADER;
+static int NUM_STARS = 0, NUM_PLANETS = 0, NUM_BODIES = 0, NUM_MOONS = 0;
+static const int MAX_DEBRIS_BODIES = 128;
+static const int MAX_DEBRIS_PER_IMPACT = 16;
+
+struct DebrisThermalState {
+    double temperature_kelvin = 300.0;
+    double vapor_fraction = 0.0;
+    double condensed_density = 1.0;
+    double specific_internal_energy = 0.0;
+    double smoothing_length_au = 0.0;
+    int system_index = -1;
+    Rgb surface_color{0.42, 0.34, 0.25};
+    double surface_seed = 0.0;
+    Vec3 spin_axis{0.0, 1.0, 0.0};
+    double spin_phase = 0.0;
+    double spin_rate = 0.0;
+    double roughness = 0.4;
+};
+struct CollisionVisualState {
+    Vec3 local_axis{1.0, 0.0, 0.0};
+    double deformation = 0.0;
+    double heat = 0.0;
+};
+struct PendingCollision {
+    CollisionEvent event;
+    double simulation_time = 0.0;
+    double elapsed_in_step = 0.0;
+    double energy_before = 0.0;
+    double wall_elapsed = 0.0;
+    uint64_t serial = 0;
+};
+struct CollisionEventDisplay {
+    int first_body = -1;
+    int second_body = -1;
+    double simulation_time = 0.0;
+};
+static std::vector<DebrisThermalState> debris_thermal_state;
+static std::vector<Vec3> debris_spin;
+static std::vector<CollisionVisualState> collision_visual_state;
+static std::optional<PendingCollision> pending_collision;
+static std::optional<CollisionEventDisplay> collision_event_display;
+static uint64_t collision_event_serial = 0;
+static int debris_body_index(int slot);
 
 static std::string shader_number(double value) { return fmt("%.9g", value); }
 
 static void load_all_shaders() {
     const std::pair<std::string, std::string> max_lights = {"MAX_STAR_LIGHTS", std::to_string(MAX_STAR_LIGHTS)};
+    const std::pair<std::string, std::string> moon_start = {
+    "MOON_START", std::to_string(NUM_STARS + NUM_PLANETS)
+   };
     const std::pair<std::string, std::string> rocky = {"ROCKY_SHELL", shader_number(ROCKY_SHELL)};
     const std::pair<std::string, std::string> gas = {"GAS_SHELL", shader_number(GAS_SHELL)};
     LABEL_VERTEX_SHADER = load_shader("label.vert");
@@ -282,11 +330,13 @@ static void load_all_shaders() {
     POINT_FRAGMENT_SHADER = load_shader("point.frag", {}, {"display.glsl"});
     LINE_VERTEX_SHADER = load_shader("line.vert");
     LINE_FRAGMENT_SHADER = load_shader("line.frag", {}, {"display.glsl"});
-    BODY_VERTEX_SHADER = load_shader("body.vert", {}, {"body_noise.glsl"});
+    BODY_VERTEX_SHADER = load_shader("body.vert", {}, {"body_noise.glsl", "collision_deformation.glsl"});
     BODY_FRAGMENT_SHADER =
-        load_shader("body.frag", {max_lights}, {"body_noise.glsl", "display.glsl", "lighting.glsl"});
-    STAR_VERTEX_SHADER = load_shader("star.vert");
-    STAR_FRAGMENT_SHADER = load_shader("star.frag", {max_lights}, {"body_noise.glsl"});
+    load_shader("body.frag", {max_lights, moon_start},
+                {"body_noise.glsl", "display.glsl", "lighting.glsl", "collision_deformation.glsl"});
+    STAR_VERTEX_SHADER = load_shader("star.vert", {}, {"body_noise.glsl", "collision_deformation.glsl"});
+    STAR_FRAGMENT_SHADER =
+        load_shader("star.frag", {max_lights}, {"body_noise.glsl", "collision_deformation.glsl"});
     FULLSCREEN_VERTEX_SHADER = load_shader("fullscreen.vert");
     NEBULA_FRAGMENT_SHADER =
         load_shader("nebula.frag", {{"NUM_NEBULAE", std::to_string(NUM_NEBULAE)}}, {"display.glsl"});
@@ -313,6 +363,8 @@ static void load_all_shaders() {
         {max_lights, extent, {"CORONA_GAIN", shader_number(CORONA_GAIN)},
          {"CHROMOSPHERE_BRIGHTNESS", shader_number(CHROMOSPHERE_BRIGHTNESS)}},
         {"body_noise.glsl"});
+    DEBRIS_VERTEX_SHADER = load_shader("debris.vert");
+    DEBRIS_FRAGMENT_SHADER = load_shader("debris.frag", {max_lights}, {"display.glsl"});
 }
 
 // ============================================================
@@ -325,13 +377,12 @@ struct StarRow {
     double mass, density;
     Vec3 position, velocity;
     Rgb color;
-    double size;
 };
-// mass, density, position, velocity, colour, reference pixel size
+// mass, density, position, velocity, colour
 static const std::vector<StarRow> TRINARY_STAR_TABLE = {
-    {1.0, 1.41, {-2.373333, -0.640000,  0.246667}, {-1.5, -2.5, 1.2}, {1.0, 0.82, 0.48}, 55.0},
-    {0.8, 1.41, { 2.426667, -1.540000, -1.253333}, { 2.5,  1.0, -1.5}, {0.55, 0.72, 1.0}, 50.0},
-    {1.2, 1.41, { 0.326667,  2.360000,  1.446667}, {-1.0,  0.8,  1.0}, {1.0, 0.45, 0.28}, 62.0},
+    {1.0, 1.41, {-2.373333, -0.640000,  0.246667}, {-1.5, -2.5, 1.2}, {1.0, 0.82, 0.48}},
+    {0.8, 1.41, { 2.426667, -1.540000, -1.253333}, { 2.5,  1.0, -1.5}, {0.55, 0.72, 1.0}},
+    {1.2, 1.41, { 0.326667,  2.360000,  1.446667}, {-1.0,  0.8,  1.0}, {1.0, 0.45, 0.28}},
 };
 
 struct PlanetRow {
@@ -339,20 +390,19 @@ struct PlanetRow {
     const char* type;
     double rotation_period_h, mass, density, orbit_radius;
     Rgb color;
-    double size;
 };
-// name, type, rotation period (h), mass, density, orbit radius, colour, reference pixel size
+// name, type, rotation period (h), mass, density, orbit radius, colour
 static const std::vector<PlanetRow> TRINARY_PLANET_TABLE = {
-   {"Rock 1", "rocky", 24.0, 1.0e-6, 5.5, 0.36, {0.75, 0.67, 0.57}, 5.0},
-    {"Rock 2", "rocky", 36.0, 2.0e-6, 5.2, 0.54, {0.75, 0.35, 0.20}, 5.0},
-    {"Rock 3", "rocky", 23.93, 3.0e-6, 4.5, 0.75, {0.80, 0.72, 0.48}, 6.0},
-    {"Rock 4", "rocky", 24.62, 2.5e-6, 5.0, 1.02, {0.55, 0.52, 0.48}, 6.0},
-    {"Rock 5", "rocky", 18.0, 4.0e-6, 3.9, 1.32, {0.65, 0.38, 0.28}, 6.0},
-    {"Rock 6", "rocky", 30.0, 5.0e-6, 4.0, 1.68, {0.68, 0.58, 0.42}, 7.0},
-    {"Gas 1", "gas", 9.93, 1.0e-4, 1.3, 2.16, {0.85, 0.63, 0.40}, 9.0},
-    {"Gas 2", "gas", 10.7, 2.0e-4, 0.8, 2.64, {0.75, 0.67, 0.50}, 10.0},
-    {"Gas 3", "gas", 9.9, 3.0e-4, 0.5, 3.15, {0.70, 0.78, 0.85}, 11.0},
-    {"Gas 4", "gas", 16.1, 5.0e-4, 0.3, 3.66, {0.85, 0.72, 0.58}, 12.0},
+    {"Blackglass-01", "rocky", 24.0, 1.0e-6, 5.5, 8.0, {0.75, 0.67, 0.57}},
+    {"Ghostwire-02", "rocky", 36.0, 2.0e-6, 5.2, 9.6, {0.75, 0.35, 0.20}},
+    {"Neon Scar-03", "rocky", 23.93, 3.0e-6, 4.5, 11.5, {0.80, 0.72, 0.48}},
+    {"Null Harbor-04", "rocky", 24.62, 2.5e-6, 5.0, 13.8, {0.55, 0.52, 0.48}},
+    {"Chrome Tide-05", "rocky", 18.0, 4.0e-6, 3.9, 16.6, {0.65, 0.38, 0.28}},
+    {"Afterglow-06", "rocky", 30.0, 5.0e-6, 4.0, 19.9, {0.68, 0.58, 0.42}},
+    {"Wire Saint-07", "gas", 9.93, 1.0e-4, 1.3, 23.9, {0.85, 0.63, 0.40}},
+    {"Phantom Grid-08", "gas", 10.7, 2.0e-4, 0.8, 28.7, {0.75, 0.67, 0.50}},
+    {"Redline-09", "gas", 9.9, 3.0e-4, 0.5, 34.4, {0.70, 0.78, 0.85}},
+    {"Signal Bloom-10", "gas", 16.1, 5.0e-4, 0.3, 41.3, {0.85, 0.72, 0.58}},
 };
 
 static const double GOLDEN_ANGLE = 2.399963229728653;
@@ -456,29 +506,65 @@ struct SystemRecipe {
 
 // ---------- world state (filled in init_world) ----------
 
-static std::vector<double> star_masses, star_densities, star_sizes, star_luminosities;
+static std::vector<double> star_masses, star_densities, star_luminosities;
 static Vec3s star_positions, star_velocities;
 static std::vector<Rgb> star_colors;
 static std::vector<StellarType> star_types;
 
 static std::vector<std::string> planet_names, planet_types;
 static std::vector<double> planet_rotation_period_hours, planet_masses, planet_densities,
-    planet_orbit_radii, planet_sizes;
+    planet_orbit_radii;
 static std::vector<Rgb> planet_colors;
 static Vec3s planet_positions, planet_velocities;
+
+static std::vector<std::string> moon_names, moon_types;
+static std::vector<double> moon_rotation_period_hours, moon_masses, moon_densities,
+    moon_orbit_radii;
+static std::vector<Rgb> moon_colors;
+static Vec3s moon_positions, moon_velocities;
 
 static std::vector<std::string> system_names = {
     "The Trinary",   "Neonwake",   "Glass Meridian",    "Rustbelt Reach", "Blue Static",
     "Ghostline",     "Chrome Orchard", "Nightmarket",   "The Major Leagues",
 };
+static const std::vector<std::string> CYBERPUNK_PLANET_NAMES = {
+    "Blackglass", "Ghostwire", "Neon Scar", "Null Harbor", "Chrome Tide", "Afterglow",
+    "Wire Saint", "Phantom Grid", "Redline", "Signal Bloom", "Velvet Engine", "Static Eden",
+};
+static const std::vector<std::string> CYBERPUNK_MOON_NAMES = {
+    "Chrome Shard", "Dead Channel", "Glitchlight", "Copper Wraith",
+    "Hollow Signal", "Night Bloom", "Silver Static", "Ghost Relay",
+};
+
+static std::string cyberpunk_planet_name(int system_index, int ordinal) {
+    const std::string& codename =
+        CYBERPUNK_PLANET_NAMES[static_cast<size_t>(ordinal + system_index * 3) %
+                               CYBERPUNK_PLANET_NAMES.size()];
+    return system_names[system_index] + " " + codename + "-" + std::to_string(ordinal + 1);
+}
+
+static std::string cyberpunk_moon_name(const std::string& parent_name, int ordinal) {
+    const std::string& codename =
+        CYBERPUNK_MOON_NAMES[static_cast<size_t>(ordinal) % CYBERPUNK_MOON_NAMES.size()];
+    return parent_name + " / " + codename + "-" + std::to_string(ordinal + 1);
+}
+
 static std::vector<std::vector<int>> system_star_indices, system_planet_indices;
+static std::vector<int> moon_parent_planet_indices;
+static std::vector<int> moon_parent_body_indices;
+static std::vector<std::vector<int>> planet_moon_indices;
 static std::vector<int> body_system;
 static std::vector<SystemRecipe> system_recipes;
 static std::vector<int> system_proxy_planet_indices;
 static std::vector<unsigned char> system_generated;
+static std::vector<unsigned char> initial_system_generated;
+static Doubles initial_system_proxy_masses;
 
-static int NUM_STARS = 0, NUM_PLANETS = 0, NUM_BODIES = 0;
+static std::vector<float> body_color_array;
+static std::vector<std::array<float, 3>> linear_body_colors;
+static Doubles body_albedos;
 static Doubles masses, densities, volumes_km3, collision_radii;
+static Doubles body_specific_internal_energy;
 static Vec3s positions, velocities;
 static std::vector<std::string> star_names, body_names;
 
@@ -488,20 +574,30 @@ static Vec3s rotation_axes;
 
 static const double MIN_MASS_SOLAR = 1e-12;
 static const double MIN_VOLUME_KM3 = 1e-12;
-static const double MIN_VISUAL_SCALE = 0.01;
 static const double MIN_ROTATION_PERIOD_DAYS = 0.01;
 
 static std::vector<Rgb> body_colors;
-static Doubles body_reference_pixel_sizes;
-static const double REFERENCE_CAMERA_DISTANCE_AU = 4.5;
-static const double REFERENCE_PROJECTION_SCALE = 1.0 / std::tan(FOV_DEGREES * PI / 180.0 * 0.5);
-static Doubles body_visual_exaggeration, body_visual_scales, body_is_star, body_is_gas, body_seeds,
-    body_oblateness, body_roughness;
+static Doubles body_is_star, body_is_gas, body_seeds, body_oblateness, body_roughness;
 
 static Vec3s initial_positions, initial_velocities;
-static Doubles initial_masses, initial_volumes_km3, initial_body_visual_scales,
-    initial_rotation_period_years, initial_rotation_phases;
+static Doubles initial_masses, initial_volumes_km3, initial_rotation_period_years, initial_rotation_phases;
 static std::vector<unsigned char> body_active, body_is_proxy, initial_body_active, initial_body_is_proxy;
+static std::vector<int> body_merged_into;
+static Vec3s initial_rotation_axes;
+static Doubles initial_star_masses, initial_star_densities, initial_star_luminosities,
+    initial_star_rotation_period_years, initial_planet_masses, initial_planet_densities,
+    initial_planet_rotation_period_hours, initial_moon_masses, initial_moon_densities,
+    initial_moon_rotation_period_hours, initial_moon_orbit_radii, initial_body_albedos,
+    initial_body_is_gas;
+static std::vector<std::string> initial_body_names, initial_star_names, initial_planet_names, initial_moon_names;
+static std::vector<std::string> initial_planet_types;
+static std::vector<Rgb> initial_body_colors, initial_star_colors, initial_planet_colors, initial_moon_colors;
+static std::vector<float> initial_body_color_array;
+static std::vector<std::array<float, 3>> initial_linear_body_colors;
+static double simulation_years = 0.0;
+static double radiated_energy = 0.0;
+static double thermal_floor_energy_added = 0.0;
+static double collision_energy_residual = 0.0;
 static bool atmospheres_initialized = false;
 static bool streamed_state_changed = false;
 static std::vector<int> active_physics_bodies, rendered_star_indices, rendered_planet_indices,
@@ -520,7 +616,48 @@ static Vec3 weighted_average(const Vec3s& values, const Doubles& weights, const 
     return sum / total;
 }
 
+static void capture_initial_state() {
+    initial_positions = positions;
+    initial_velocities = velocities;
+    initial_masses = masses;
+    initial_volumes_km3 = volumes_km3;
+    initial_rotation_period_years = rotation_period_years;
+    initial_rotation_phases = rotation_phases;
+    initial_body_active = body_active;
+    initial_body_is_proxy = body_is_proxy;
+    initial_rotation_axes = rotation_axes;
+    initial_body_is_gas = body_is_gas;
+    initial_planet_types = planet_types;
+    initial_body_names = body_names;
+    initial_body_colors = body_colors;
+    initial_body_color_array = body_color_array;
+    initial_linear_body_colors = linear_body_colors;
+    initial_body_albedos = body_albedos;
+    initial_star_names = star_names;
+    initial_star_masses = star_masses;
+    initial_star_densities = star_densities;
+    initial_star_luminosities = star_luminosities;
+    initial_star_colors = star_colors;
+    initial_star_rotation_period_years = star_rotation_period_years;
+    initial_planet_names = planet_names;
+    initial_planet_masses = planet_masses;
+    initial_planet_densities = planet_densities;
+    initial_planet_colors = planet_colors;
+    initial_planet_rotation_period_hours = planet_rotation_period_hours;
+    initial_moon_names = moon_names;
+    initial_moon_masses = moon_masses;
+    initial_moon_densities = moon_densities;
+    initial_moon_colors = moon_colors;
+    initial_moon_rotation_period_hours = moon_rotation_period_hours;
+    initial_moon_orbit_radii = moon_orbit_radii;
+    initial_system_generated = system_generated;
+    initial_system_proxy_masses.clear();
+    for (const SystemRecipe& recipe : system_recipes)
+        initial_system_proxy_masses.push_back(recipe.proxy_mass);
+}
+
 static void update_body_physics(int body_index = -1);
+static void stream_system_planets(int system_index, bool generate);
 
 static void init_world() {
     // ---- central trinary ----
@@ -530,7 +667,6 @@ static void init_world() {
         star_positions.push_back(row.position);
         star_velocities.push_back(row.velocity);
         star_colors.push_back(row.color);
-        star_sizes.push_back(row.size);
         star_types.push_back(StellarType::MainSequence);
         star_luminosities.push_back(stellar_luminosity(StellarType::MainSequence, row.mass,
                                                        stellar_radius_au(StellarType::MainSequence, row.mass)));
@@ -538,21 +674,29 @@ static void init_world() {
 
    
     for (const auto& row : TRINARY_PLANET_TABLE) {
-        planet_names.push_back(row.name);
+        planet_names.push_back(system_names[0] + " " + row.name);
         planet_types.push_back(row.type);
         planet_rotation_period_hours.push_back(row.rotation_period_h);
         planet_masses.push_back(row.mass);
         planet_densities.push_back(row.density);
         planet_orbit_radii.push_back(row.orbit_radius);
         planet_colors.push_back(row.color);
-        planet_sizes.push_back(row.size);
     }
 
+    double trinary_mass = 0.0;
+    Vec3 trinary_center, trinary_velocity;
+    for (size_t i = 0; i < star_masses.size(); ++i) {
+        trinary_mass += star_masses[i];
+        trinary_center += star_masses[i] * star_positions[i];
+        trinary_velocity += star_masses[i] * star_velocities[i];
+    }
+    trinary_center /= trinary_mass;
+    trinary_velocity /= trinary_mass;
     auto [trinary_offsets, trinary_orbit_velocities] =
-        circular_planet_orbits(planet_orbit_radii, star_masses[0], 5.0);
+        circular_planet_orbits(planet_orbit_radii, trinary_mass, 2.0);
     for (size_t i = 0; i < trinary_offsets.size(); ++i) {
-        planet_positions.push_back(star_positions[0] + trinary_offsets[i]);
-        planet_velocities.push_back(star_velocities[0] + trinary_orbit_velocities[i]);
+        planet_positions.push_back(trinary_center + trinary_offsets[i]);
+        planet_velocities.push_back(trinary_velocity + trinary_orbit_velocities[i]);
     }
 
     // ============================================================
@@ -662,12 +806,6 @@ static void init_world() {
                                         : type == StellarType::RedGiant
                                               ? Rgb{1.0, 0.30, 0.08}
                                               : Rgb{0.72, 0.86, 1.0});
-        star_sizes.push_back(is_major_leagues ? 125.0
-                                              : type == StellarType::RedGiant
-                                                    ? 110.0
-                                                    : type == StellarType::NeutronStar || type == StellarType::Pulsar
-                                                          ? 75.0
-                                                          : std::clamp(55.0 * std::pow(star_mass, 0.8), 22.0, 62.0));
         star_types.push_back(type);
         star_luminosities.push_back(stellar_luminosity(type, star_mass, star_radius));
 
@@ -682,7 +820,6 @@ static void init_world() {
             star_velocities.push_back(system_velocity +
                                       (star_mass / planet_central_mass) * relative_speed * binary_normal);
             star_colors.push_back({1.0, 0.66, 0.38});
-            star_sizes.push_back(115.0);
             star_types.push_back(StellarType::MainSequence);
             double companion_radius = stellar_radius_au(StellarType::MainSequence, companion_mass);
             star_luminosities.push_back(
@@ -714,38 +851,89 @@ static void init_world() {
         system_generated.push_back(0);
     }
 
-    NUM_STARS = static_cast<int>(star_masses.size());
+  NUM_STARS = static_cast<int>(star_masses.size());
+
     NUM_PLANETS = 0;
-    for (const auto& slots : system_planet_indices) NUM_PLANETS += static_cast<int>(slots.size());
-    NUM_BODIES = NUM_STARS + NUM_PLANETS;
+       for (const auto& slots : system_planet_indices)
+    NUM_PLANETS += static_cast<int>(slots.size());
+
+// Allocate moon slots and establish parent mappings.
+    moon_parent_planet_indices.clear();
+    planet_moon_indices.assign(NUM_PLANETS, {});
+
+       for (int planet = 0; planet < NUM_PLANETS; ++planet) {
+    // Initially, assign either one or two moons per planet.
+    const int moon_count = 1 + (planet % 2);
+
+       for (int j = 0; j < moon_count; ++j) {
+        const int moon = static_cast<int>(moon_parent_planet_indices.size());
+
+        moon_parent_planet_indices.push_back(planet);
+        planet_moon_indices[planet].push_back(moon);
+       }
+    }
+
+    NUM_MOONS = static_cast<int>(moon_parent_planet_indices.size());
+    moon_parent_body_indices.resize(NUM_MOONS);
+    for (int moon = 0; moon < NUM_MOONS; ++moon)
+        moon_parent_body_indices[moon] = NUM_STARS + moon_parent_planet_indices[moon];
+
+    NUM_BODIES = NUM_STARS + NUM_PLANETS + NUM_MOONS;
     planet_names.resize(NUM_PLANETS);
     planet_types.resize(NUM_PLANETS);
     planet_rotation_period_hours.resize(NUM_PLANETS, 0.0);
     planet_masses.resize(NUM_PLANETS, 0.0);
     planet_densities.resize(NUM_PLANETS, 0.0);
     planet_orbit_radii.resize(NUM_PLANETS, 0.0);
-    planet_sizes.resize(NUM_PLANETS, 0.0);
     planet_colors.resize(NUM_PLANETS, Rgb{});
     planet_positions.resize(NUM_PLANETS);
     planet_velocities.resize(NUM_PLANETS);
+    for (size_t system = 1; system < system_planet_indices.size(); ++system)
+        for (size_t ordinal = 0; ordinal < system_planet_indices[system].size(); ++ordinal)
+            planet_names[system_planet_indices[system][ordinal]] =
+                cyberpunk_planet_name(static_cast<int>(system), static_cast<int>(ordinal));
+    moon_names.resize(NUM_MOONS);
+    moon_types.resize(NUM_MOONS);
+    moon_rotation_period_hours.resize(NUM_MOONS, 0.0);
+    moon_masses.resize(NUM_MOONS, 0.0);
+    moon_densities.resize(NUM_MOONS, 0.0);
+    moon_orbit_radii.resize(NUM_MOONS, 0.0);
+    moon_colors.resize(NUM_MOONS, Rgb{});
+    moon_positions.resize(NUM_MOONS);
+    moon_velocities.resize(NUM_MOONS);
+    for (int moon = 0; moon < NUM_MOONS; ++moon) {
+        int parent = moon_parent_planet_indices[moon];
+        const auto& siblings = planet_moon_indices[parent];
+        auto sibling = std::find(siblings.begin(), siblings.end(), moon);
+        moon_names[moon] =
+            cyberpunk_moon_name(planet_names[parent], static_cast<int>(sibling - siblings.begin()));
+    }
     if (NUM_STARS > MAX_STAR_LIGHTS)
         throw std::runtime_error("At most " + std::to_string(MAX_STAR_LIGHTS) +
                                  " stars can be used as shader light sources.");
 
     // Stars first, then planets, in one gravitational system with zero total momentum.
-    masses = star_masses;
-    masses.insert(masses.end(), planet_masses.begin(), planet_masses.end());
-    densities = star_densities;
-    densities.insert(densities.end(), planet_densities.begin(), planet_densities.end());
-    positions = star_positions;
-    positions.insert(positions.end(), planet_positions.begin(), planet_positions.end());
-    velocities = star_velocities;
-    velocities.insert(velocities.end(), planet_velocities.begin(), planet_velocities.end());
+   masses = star_masses;
+   masses.insert(masses.end(), planet_masses.begin(), planet_masses.end());
+   masses.insert(masses.end(), moon_masses.begin(), moon_masses.end());
+
+   densities = star_densities;
+   densities.insert(densities.end(), planet_densities.begin(), planet_densities.end());
+   densities.insert(densities.end(), moon_densities.begin(), moon_densities.end());
+
+   positions = star_positions;
+   positions.insert(positions.end(), planet_positions.begin(), planet_positions.end());
+   positions.insert(positions.end(), moon_positions.begin(), moon_positions.end());
+
+   velocities = star_velocities;
+   velocities.insert(velocities.end(), planet_velocities.begin(), planet_velocities.end());
+   velocities.insert(velocities.end(), moon_velocities.begin(), moon_velocities.end());
     body_active.assign(NUM_BODIES, 0);
     body_is_proxy.assign(NUM_BODIES, 0);
+    body_merged_into.assign(NUM_BODIES, -1);
     for (int i = 0; i < NUM_STARS; ++i) body_active[i] = 1;
     for (int planet : system_planet_indices[0]) body_active[NUM_STARS + planet] = 1;
-    // Dormant systems keep one gravitating proxy at the deterministic planets' barycentre.
+    // Outer systems start with a temporary proxy before their deterministic bodies are expanded.
     for (size_t s = 1; s < system_planet_indices.size(); ++s) {
         const auto& recipe = system_recipes[s];
         const auto& slots = system_planet_indices[s];
@@ -772,6 +960,13 @@ static void init_world() {
         velocities[proxy] = weighted_average(velocities, masses, system_star_indices[s]) + proxy_velocity;
         body_active[proxy] = 1;
         body_is_proxy[proxy] = 1;
+        const int proxy_planet = system_proxy_planet_indices[s];
+        planet_names[proxy_planet] = system_names[s] + " planetary mass proxy";
+        planet_types[proxy_planet] = "proxy";
+        planet_masses[proxy_planet] = recipe.proxy_mass;
+        planet_densities[proxy_planet] = 1.0;
+        planet_orbit_radii[proxy_planet] = 0.0;
+        planet_colors[proxy_planet] = Rgb{0.36, 0.52, 0.66};
     }
     {
         Vec3 momentum;
@@ -793,8 +988,10 @@ static void init_world() {
     }
     body_names = star_names;
     body_names.insert(body_names.end(), planet_names.begin(), planet_names.end());
-    for (size_t s = 1; s < system_proxy_planet_indices.size(); ++s)
-        body_names[NUM_STARS + system_proxy_planet_indices[s]] = system_names[s] + " planetary mass proxy";
+    body_names.insert(body_names.end(), moon_names.begin(), moon_names.end());
+           for (size_t s = 1; s < system_proxy_planet_indices.size(); ++s)
+    body_names[NUM_STARS + system_proxy_planet_indices[s]] =
+        system_names[s] + " planetary mass proxy";
 
     // ============================================================
     // SPIN
@@ -809,10 +1006,20 @@ static void init_world() {
         star_rotation_period_years.push_back(period_days / DAYS_PER_YEAR);
     }
     for (double hours : planet_rotation_period_hours)
-        planet_rotation_period_years.push_back(hours > 0.0 ? hours / (24.0 * DAYS_PER_YEAR) : 1.0);
+    planet_rotation_period_years.push_back(
+        hours > 0.0 ? hours / (24.0 * DAYS_PER_YEAR) : 1.0);
+
     rotation_period_years = star_rotation_period_years;
-    rotation_period_years.insert(rotation_period_years.end(), planet_rotation_period_years.begin(),
-                                 planet_rotation_period_years.end());
+    rotation_period_years.insert(
+    rotation_period_years.end(),
+    planet_rotation_period_years.begin(),
+    planet_rotation_period_years.end());
+
+// Reserve one rotation period for every moon.
+// Actual values will be assigned when each moon is generated.
+    for (int i = 0; i < NUM_MOONS; ++i)
+    rotation_period_years.push_back(1.0);
+
     for (int i = 0; i < NUM_BODIES; ++i) rotation_phases.push_back(rotation_rng.uniform(0.0, 2.0 * PI));
     rotation_axes.assign(NUM_BODIES, Vec3{});
 
@@ -849,9 +1056,8 @@ static void init_world() {
     }
 
     // ============================================================
-    // PHYSICAL RADII AND DISPLAY SETTINGS
-    // Radii follow from mass and density. Display exaggeration keeps the spheres
-    // visible at astronomical scales; physics always uses collision_radii.
+    // PHYSICAL RADII
+    // Render meshes and collisions both use radii derived from mass and density.
     // ============================================================
     collision_radii.resize(NUM_BODIES);
     volumes_km3.resize(NUM_BODIES);
@@ -861,25 +1067,28 @@ static void init_world() {
         double r_km = collision_radii[i] * AU_METERS / 1000.0;
         volumes_km3[i] = (4.0 / 3.0) * PI * r_km * r_km * r_km;
     }
-
+    for (size_t system = 1; system < system_proxy_planet_indices.size(); ++system) {
+        const int proxy = NUM_STARS + system_proxy_planet_indices[system];
+        densities[proxy] = 1.0;
+        collision_radii[proxy] = sphere_radius_au(masses[proxy], densities[proxy]);
+        volumes_km3[proxy] = volume_km3_for_radius(collision_radii[proxy]);
+    }
     body_colors = star_colors;
     body_colors.insert(body_colors.end(), planet_colors.begin(), planet_colors.end());
-    body_reference_pixel_sizes = star_sizes;
-    body_reference_pixel_sizes.insert(body_reference_pixel_sizes.end(), planet_sizes.begin(), planet_sizes.end());
-    body_visual_exaggeration.assign(NUM_BODIES, 0.0);
-    for (int i = 0; i < NUM_BODIES; ++i) {
-        if (!body_active[i] || body_is_proxy[i]) continue;
-        body_visual_exaggeration[i] = body_reference_pixel_sizes[i] * REFERENCE_CAMERA_DISTANCE_AU /
-                                      (REFERENCE_PROJECTION_SCALE * HEIGHT * collision_radii[i]);
+    body_colors.insert(body_colors.end(), moon_colors.begin(), moon_colors.end());
+    for (size_t system = 1; system < system_proxy_planet_indices.size(); ++system) {
+        const int proxy = NUM_STARS + system_proxy_planet_indices[system];
+        body_colors[proxy] = Rgb{0.36, 0.52, 0.66};
     }
-    body_visual_scales.assign(NUM_BODIES, 0.0);
-    for (int i = 0; i < NUM_BODIES; ++i)
-        if (body_active[i] && !body_is_proxy[i]) body_visual_scales[i] = 1.0;
+
+    collision_visual_state.assign(NUM_BODIES, CollisionVisualState{});
     body_is_star.assign(NUM_BODIES, 0.0);
     for (int i = 0; i < NUM_STARS; ++i) body_is_star[i] = 1.0;
     body_is_gas.assign(NUM_BODIES, 0.0);
     for (int i = 0; i < NUM_PLANETS; ++i)
         body_is_gas[NUM_STARS + i] = planet_types[i] == "gas" ? 1.0 : 0.0;
+    for (size_t system = 1; system < system_proxy_planet_indices.size(); ++system)
+        body_is_gas[NUM_STARS + system_proxy_planet_indices[system]] = 0.0;
 
     Rng shape_rng(777);
     body_seeds.resize(NUM_BODIES);
@@ -887,7 +1096,7 @@ static void init_world() {
     body_oblateness.assign(NUM_BODIES, 0.0);
     body_roughness.assign(NUM_BODIES, 0.0);
 
-    for (int planet_index = 0; planet_index < static_cast<int>(planet_types.size()); ++planet_index) {
+       for (int planet_index = 0; planet_index < static_cast<int>(planet_types.size()); ++planet_index) {
         int body_index = NUM_STARS + planet_index;
         if (planet_types[planet_index] == "gas") {
             // Faster spin -> flatter planet.
@@ -897,73 +1106,300 @@ static void init_world() {
             body_roughness[body_index] = shape_rng.uniform(0.03, 0.10);
         }
     }
+    for (size_t system = 1; system < system_proxy_planet_indices.size(); ++system) {
+        const int proxy = NUM_STARS + system_proxy_planet_indices[system];
+        body_oblateness[proxy] = 0.0;
+        body_roughness[proxy] = 0.0;
+    }
 
-    initial_positions = positions;
-    initial_velocities = velocities;
-    initial_masses = masses;
-    initial_volumes_km3 = volumes_km3;
-    initial_body_visual_scales = body_visual_scales;
-    initial_rotation_period_years = rotation_period_years;
-    initial_rotation_phases = rotation_phases;
-    initial_body_active = body_active;
-    initial_body_is_proxy = body_is_proxy;
+    // ============================================================
+    // CENTRAL SYSTEM MOONS
+    // Initialize the moons of the already-generated trinary planets.
+    // ============================================================
+
+    double central_planet_mass = 0.0;
+    double central_host_mass = 0.0;
+
+    for (int planet : system_planet_indices[0])
+        central_planet_mass += masses[NUM_STARS + planet];
+
+    for (int star : system_star_indices[0])
+        central_host_mass += masses[star];
+
+    // Keep the original combined planet mass as the planet-plus-moon budget.
+    const double planet_mass_budget = central_planet_mass / 1.001;
+    const double total_moon_mass_budget = central_planet_mass - planet_mass_budget;
+    double adjusted_planet_mass_sum = 0.0;
+    for (int planet : system_planet_indices[0]) {
+        const int body = NUM_STARS + planet;
+        masses[body] /= 1.001;
+        planet_masses[planet] = masses[body];
+        collision_radii[body] = sphere_radius_au(masses[body], densities[body]);
+        volumes_km3[body] = volume_km3_for_radius(collision_radii[body]);
+        adjusted_planet_mass_sum += masses[body];
+    }
+
+    for (int planet : system_planet_indices[0]) {
+        const int planet_body = NUM_STARS + planet;
+        const auto& moons = planet_moon_indices[planet];
+
+        if (moons.empty())
+            continue;
+
+        const double parent_mass = masses[planet_body];
+
+        const double moon_mass_per_body =
+            total_moon_mass_budget *
+            (parent_mass / adjusted_planet_mass_sum) /
+            static_cast<double>(moons.size());
+
+        const double hill_radius =
+            planet_orbit_radii[planet] *
+            std::cbrt(parent_mass / (3.0 * central_host_mass));
+
+        const Vec3 parent_reference_position = positions[planet_body];
+        const Vec3 parent_reference_velocity = velocities[planet_body];
+
+        Vec3 weighted_position_offset;
+        Vec3 weighted_velocity_offset;
+        double total_moon_mass = 0.0;
+
+        for (size_t moon_orbit = 0; moon_orbit < moons.size(); ++moon_orbit) {
+            const int moon = moons[moon_orbit];
+            const int moon_body = NUM_STARS + NUM_PLANETS + moon;
+
+            const double moon_radius =
+                std::max(3.0 * collision_radii[planet_body],
+                         (0.18 + 0.18 * static_cast<double>(moon_orbit)) * hill_radius);
+
+            const double angle = rotation_rng.uniform(0.0, 2.0 * PI);
+
+            // Construct the moon's orbital plane from the planet's spin axis.
+            Vec3 normal = rotation_axes[planet_body];
+
+            Vec3 reference = std::abs(normal.y) < 0.9
+                                 ? Vec3{0.0, 1.0, 0.0}
+                                 : Vec3{1.0, 0.0, 0.0};
+
+            Vec3 tangent = cross(normal, reference);
+            tangent /= norm(tangent);
+
+            Vec3 bitangent = cross(normal, tangent);
+
+            Vec3 radial =
+                std::cos(angle) * tangent +
+                std::sin(angle) * bitangent;
+
+            Vec3 orbital_direction = cross(normal, radial);
+
+            const Vec3 relative_position = moon_radius * radial;
+
+            const double orbital_speed =
+                std::sqrt(G * (parent_mass + moon_mass_per_body) /
+                          moon_radius);
+
+            const Vec3 relative_velocity =
+                orbital_speed * orbital_direction;
+
+            moon_names[moon] =
+                cyberpunk_moon_name(planet_names[planet], static_cast<int>(moon_orbit));
+
+            moon_types[moon] = "rocky";
+            moon_masses[moon] = moon_mass_per_body;
+            moon_densities[moon] = rotation_rng.uniform(2.0, 5.0);
+            moon_orbit_radii[moon] = moon_radius;
+            moon_rotation_period_hours[moon] =
+                rotation_rng.uniform(10.0, 80.0);
+
+            moon_colors[moon] = Rgb{0.72, 0.72, 0.68};
+
+            masses[moon_body] = moon_mass_per_body;
+            densities[moon_body] = moon_densities[moon];
+
+            collision_radii[moon_body] =
+                sphere_radius_au(moon_mass_per_body, moon_densities[moon]);
+
+            const double radius_km =
+                collision_radii[moon_body] * AU_METERS / 1000.0;
+
+            volumes_km3[moon_body] =
+                (4.0 / 3.0) * PI *
+                radius_km * radius_km * radius_km;
+
+            rotation_period_years[moon_body] =
+                moon_rotation_period_hours[moon] /
+                (24.0 * DAYS_PER_YEAR);
+
+            rotation_phases[moon_body] =
+                rotation_rng.uniform(0.0, 2.0 * PI);
+
+            rotation_axes[moon_body] = normal;
+
+            body_names[moon_body] = moon_names[moon];
+            body_colors[moon_body] = moon_colors[moon];
+
+            body_is_star[moon_body] = 0.0;
+            body_is_gas[moon_body] = 0.0;
+            body_oblateness[moon_body] = 0.0;
+            body_roughness[moon_body] =
+                shape_rng.uniform(0.03, 0.10);
+
+            body_seeds[moon_body] =
+                shape_rng.uniform(0.0, 100.0);
+
+            body_active[moon_body] = 1;
+            body_is_proxy[moon_body] = 0;
+
+            // Store relative offsets until the parent recoil is calculated.
+            moon_positions[moon] = relative_position;
+            moon_velocities[moon] = relative_velocity;
+
+            weighted_position_offset +=
+                moon_mass_per_body * relative_position;
+
+            weighted_velocity_offset +=
+                moon_mass_per_body * relative_velocity;
+
+            total_moon_mass += moon_mass_per_body;
+        }
+
+        // Recoil the parent so the planet-moon barycentre stays at its
+        // original system-level position and velocity.
+        const double combined_mass = parent_mass + total_moon_mass;
+
+        positions[planet_body] =
+            parent_reference_position -
+            weighted_position_offset / combined_mass;
+
+        velocities[planet_body] =
+            parent_reference_velocity -
+            weighted_velocity_offset / combined_mass;
+
+        // Place the moons relative to the recoiling parent.
+        for (int moon : moons) {
+            const int moon_body = NUM_STARS + NUM_PLANETS + moon;
+
+            positions[moon_body] =
+                positions[planet_body] + moon_positions[moon];
+
+            velocities[moon_body] =
+                velocities[planet_body] + moon_velocities[moon];
+
+            moon_positions[moon] = positions[moon_body];
+            moon_velocities[moon] = velocities[moon_body];
+        }
+    }
+
+    debris_thermal_state.assign(MAX_DEBRIS_BODIES, DebrisThermalState{});
+    debris_spin.assign(MAX_DEBRIS_BODIES, Vec3{});
+    const size_t physics_capacity = static_cast<size_t>(NUM_BODIES + MAX_DEBRIS_BODIES);
+    positions.resize(physics_capacity);
+    velocities.resize(physics_capacity);
+    masses.resize(physics_capacity, 0.0);
+    densities.resize(physics_capacity, 0.0);
+    volumes_km3.resize(physics_capacity, 0.0);
+    collision_radii.resize(physics_capacity, 0.0);
+    body_active.resize(physics_capacity, 0);
+    body_is_proxy.resize(physics_capacity, 0);
+    body_specific_internal_energy.assign(NUM_BODIES, 0.0);
+
+    capture_initial_state();
 }
 
 // Recompute density and radius from mass and volume (one body, or all by default).
 static void update_body_physics(int body_index) {
-    int lo = body_index < 0 ? 0 : body_index, hi = body_index < 0 ? NUM_BODIES : body_index + 1;
+    int lo = body_index < 0 ? 0 : body_index;
+    int hi = body_index < 0 ? NUM_BODIES : body_index + 1;
+
     for (int i = lo; i < hi; ++i) {
         if (!body_active[i] || body_is_proxy[i]) continue;
+
         double volume_m3 = volumes_km3[i] * 1e9;
+
         if (!(volume_m3 > 0.0) || !std::isfinite(volume_m3))
             throw std::invalid_argument("Body volume must be finite and positive.");
+
         if (!(masses[i] > 0.0) || !std::isfinite(masses[i]))
             throw std::invalid_argument("Body mass must be finite and positive.");
+
         densities[i] = masses[i] * SOLAR_MASS_KG / volume_m3 / 1000.0;
+
         double radius_km = std::cbrt(3.0 * volumes_km3[i] / (4.0 * PI));
         collision_radii[i] = radius_km * 1000.0 / AU_METERS;
-        if (i < NUM_STARS)
-            body_visual_exaggeration[i] = body_reference_pixel_sizes[i] * REFERENCE_CAMERA_DISTANCE_AU /
-                                          (REFERENCE_PROJECTION_SCALE * HEIGHT * collision_radii[i]);
-        else
-            body_visual_exaggeration[i] = planet_sizes[i - NUM_STARS] * REFERENCE_CAMERA_DISTANCE_AU /
-                                          (REFERENCE_PROJECTION_SCALE * HEIGHT * collision_radii[i]);
     }
 }
 
 static void refresh_planet_appearance(int planet_index);
+static void refresh_moon_appearance(int moon_index);
 static void rebuild_atmospheres();
 static void invalidate_physics_cache();
 static void forget_history(int body_index);
 
 static void clear_streamed_planet(int planet_index) {
     const int body = NUM_STARS + planet_index;
+
+    // Clear the planet's physical state.
     body_active[body] = 0;
     body_is_proxy[body] = 0;
+    body_merged_into[body] = -1;
     masses[body] = 0.0;
     densities[body] = 0.0;
     volumes_km3[body] = 0.0;
     collision_radii[body] = 0.0;
     positions[body] = Vec3{};
     velocities[body] = Vec3{};
+
     rotation_period_years[body] = 1.0;
     rotation_phases[body] = 0.0;
     rotation_axes[body] = Vec3{};
-    body_names[body].clear();
-    planet_names[planet_index].clear();
+
+    // Clear the planet's metadata.
     planet_types[planet_index].clear();
     planet_rotation_period_hours[planet_index] = 0.0;
     planet_masses[planet_index] = 0.0;
     planet_densities[planet_index] = 0.0;
     planet_orbit_radii[planet_index] = 0.0;
-    planet_sizes[planet_index] = 0.0;
     planet_colors[planet_index] = Rgb{};
+
     body_is_gas[body] = 0.0;
     body_oblateness[body] = 0.0;
     body_roughness[body] = 0.0;
-    body_visual_exaggeration[body] = 0.0;
-    body_visual_scales[body] = 0.0;
+
+    // Clear all moons belonging to this planet.
+    for (int moon : planet_moon_indices[planet_index]) {
+        const int moon_body = NUM_STARS + NUM_PLANETS + moon;
+        moon_parent_body_indices[moon] = body;
+
+        body_active[moon_body] = 0;
+        body_is_proxy[moon_body] = 0;
+        body_merged_into[moon_body] = -1;
+        masses[moon_body] = 0.0;
+        densities[moon_body] = 0.0;
+        volumes_km3[moon_body] = 0.0;
+        collision_radii[moon_body] = 0.0;
+        positions[moon_body] = Vec3{};
+        velocities[moon_body] = Vec3{};
+
+        rotation_period_years[moon_body] = 1.0;
+        rotation_phases[moon_body] = 0.0;
+        rotation_axes[moon_body] = Vec3{};
+
+        moon_types[moon].clear();
+        moon_masses[moon] = 0.0;
+        moon_densities[moon] = 0.0;
+        moon_orbit_radii[moon] = 0.0;
+        moon_rotation_period_hours[moon] = 0.0;
+        moon_colors[moon] = Rgb{};
+        moon_positions[moon] = Vec3{};
+        moon_velocities[moon] = Vec3{};
+
+        refresh_moon_appearance(moon);
+
+        forget_history(moon_body);
+    }
+
     refresh_planet_appearance(planet_index);
+    forget_history(body);
 }
 
 static void stream_system_planets(int system_index, bool generate) {
@@ -973,22 +1409,101 @@ static void stream_system_planets(int system_index, bool generate) {
     const auto& slots = system_planet_indices[system_index];
     const int proxy_body = NUM_STARS + system_proxy_planet_indices[system_index];
     if (!generate) {
-        // Collapse detailed planets to their barycentre before freeing their physical state.
         Vec3 center, center_velocity;
-        for (int planet : slots) {
-            int body = NUM_STARS + planet;
+        double proxy_mass = 0.0;
+        auto include_in_proxy = [&](int body) {
+            if (!body_active[body] || !(masses[body] > 0.0)) return;
+            proxy_mass += masses[body];
             center += masses[body] * positions[body];
             center_velocity += masses[body] * velocities[body];
+        };
+        for (int planet : slots) {
+            include_in_proxy(NUM_STARS + planet);
+            for (int moon : planet_moon_indices[planet])
+                include_in_proxy(NUM_STARS + NUM_PLANETS + moon);
         }
-        center /= system_recipes[system_index].proxy_mass;
-        center_velocity /= system_recipes[system_index].proxy_mass;
-        for (int planet : slots) clear_streamed_planet(planet);
-        masses[proxy_body] = system_recipes[system_index].proxy_mass;
+        std::vector<int> system_debris;
+        for (int slot = 0; slot < MAX_DEBRIS_BODIES; ++slot) {
+            const int body = debris_body_index(slot);
+            if (body_active[body] &&
+                debris_thermal_state[static_cast<size_t>(slot)].system_index == system_index) {
+                include_in_proxy(body);
+                system_debris.push_back(body);
+            }
+        }
+        if (!(proxy_mass > 0.0))
+            throw std::runtime_error("Cannot collapse a generated system with no active mass.");
+        center /= proxy_mass;
+        center_velocity /= proxy_mass;
+
+        for (int planet : slots) {
+            for (int moon : planet_moon_indices[planet]) {
+                const int moon_body = NUM_STARS + NUM_PLANETS + moon;
+                body_active[moon_body] = 0;
+                body_is_proxy[moon_body] = 0;
+                body_merged_into[moon_body] = -1;
+                masses[moon_body] = 0.0;
+                densities[moon_body] = 0.0;
+                volumes_km3[moon_body] = 0.0;
+                collision_radii[moon_body] = 0.0;
+                positions[moon_body] = Vec3{};
+                velocities[moon_body] = Vec3{};
+                rotation_period_years[moon_body] = 1.0;
+                rotation_phases[moon_body] = 0.0;
+                rotation_axes[moon_body] = Vec3{};
+                body_names[moon_body].clear();
+                moon_masses[moon] = 0.0;
+                moon_densities[moon] = 0.0;
+                moon_orbit_radii[moon] = 0.0;
+                moon_positions[moon] = Vec3{};
+                moon_velocities[moon] = Vec3{};
+            }
+            clear_streamed_planet(planet);
+        }
+        for (int body : system_debris) {
+            const int slot = body - NUM_BODIES;
+            body_active[body] = 0;
+            masses[body] = 0.0;
+            densities[body] = 0.0;
+            volumes_km3[body] = 0.0;
+            collision_radii[body] = 0.0;
+            positions[body] = Vec3{};
+            velocities[body] = Vec3{};
+            debris_spin[static_cast<size_t>(slot)] = Vec3{};
+            debris_thermal_state[static_cast<size_t>(slot)] = DebrisThermalState{};
+        }
+
+        system_recipes[system_index].proxy_mass = proxy_mass;
+        masses[proxy_body] = proxy_mass;
         positions[proxy_body] = center;
         velocities[proxy_body] = center_velocity;
         body_active[proxy_body] = 1;
         body_is_proxy[proxy_body] = 1;
         body_names[proxy_body] = system_names[system_index] + " planetary mass proxy";
+        densities[proxy_body] = 1.0;
+        collision_radii[proxy_body] = sphere_radius_au(proxy_mass, densities[proxy_body]);
+        volumes_km3[proxy_body] = volume_km3_for_radius(collision_radii[proxy_body]);
+        const int proxy_planet = system_proxy_planet_indices[system_index];
+        planet_names[proxy_planet] = body_names[proxy_body];
+        planet_types[proxy_planet] = "proxy";
+        planet_masses[proxy_planet] = proxy_mass;
+        planet_densities[proxy_planet] = densities[proxy_body];
+        planet_orbit_radii[proxy_planet] = 0.0;
+        planet_colors[proxy_planet] = Rgb{0.36, 0.52, 0.66};
+        body_is_gas[proxy_body] = 0.0;
+        body_oblateness[proxy_body] = 0.0;
+        body_roughness[proxy_body] = 0.0;
+        body_colors[proxy_body] = planet_colors[proxy_planet];
+        for (int channel = 0; channel < 3; ++channel) {
+            const float color = static_cast<float>(body_colors[proxy_body][channel]);
+            body_color_array[proxy_body * 3 + channel] = color;
+            linear_body_colors[proxy_body][channel] =
+                color <= 0.04045f ? color / 12.92f : std::pow((color + 0.055f) / 1.055f, 2.4f);
+        }
+        body_albedos[proxy_body] =
+            (linear_body_colors[proxy_body][0] + linear_body_colors[proxy_body][1] +
+             linear_body_colors[proxy_body][2]) /
+            3.0;
         forget_history(proxy_body);
         system_generated[system_index] = 0;
     } else {
@@ -1021,9 +1536,11 @@ static void stream_system_planets(int system_index, bool generate) {
             const int body = NUM_STARS + planet;
             bool gas = k % 3 == 1;
             bool ice = k % 3 == 2;
-            double planet_mass = k + 1 == slots.size()
-                                     ? recipe.proxy_mass - assigned_mass
-                                     : recipe.proxy_mass * raw_masses[k] / raw_mass_sum;
+            // Reserve 0.1% of the total mass budget for moons.
+        const double planet_mass_budget = recipe.proxy_mass / 1.001;
+        double planet_mass = k + 1 == slots.size()
+                         ? planet_mass_budget - assigned_mass
+                         : planet_mass_budget * raw_masses[k] / raw_mass_sum;
             assigned_mass += planet_mass;
             double density = gas ? rng.uniform(0.3, 1.5) : ice ? rng.uniform(1.2, 2.5) : rng.uniform(3.0, 5.5);
             double period_hours = rng.uniform(gas ? 8.0 : 12.0, gas ? 20.0 : 40.0);
@@ -1031,14 +1548,13 @@ static void stream_system_planets(int system_index, bool generate) {
                             : ice ? Rgb{0.48, 0.68, 0.82}
                                   : Rgb{0.68, 0.54, 0.40};
 
-            planet_names[planet] = system_names[system_index] + " " + (gas ? "Giant " : ice ? "Ice " : "Rock ") +
-                                   std::to_string(k + 1);
+            planet_names[planet] =
+                cyberpunk_planet_name(system_index, static_cast<int>(k));
             planet_types[planet] = gas ? "gas" : ice ? "ice" : "rocky";
             planet_rotation_period_hours[planet] = period_hours;
             planet_masses[planet] = planet_mass;
             planet_densities[planet] = density;
             planet_orbit_radii[planet] = orbits[k];
-            planet_sizes[planet] = gas ? 9.0 : 5.5;
             planet_colors[planet] = color;
 
             masses[body] = planet_mass;
@@ -1059,37 +1575,215 @@ static void stream_system_planets(int system_index, bool generate) {
             collision_radii[body] = sphere_radius_au(planet_mass, density);
             double radius_km = collision_radii[body] * AU_METERS / 1000.0;
             volumes_km3[body] = (4.0 / 3.0) * PI * radius_km * radius_km * radius_km;
-            body_visual_scales[body] = 1.0;
-            body_visual_exaggeration[body] = planet_sizes[planet] * REFERENCE_CAMERA_DISTANCE_AU /
-                                             (REFERENCE_PROJECTION_SCALE * HEIGHT * collision_radii[body]);
             refresh_planet_appearance(planet);
         }
 
-        Vec3 generated_center, generated_velocity;
-        for (int planet : slots) {
-            int body = NUM_STARS + planet;
-            generated_center += masses[body] * positions[body];
-            generated_velocity += masses[body] * velocities[body];
-        }
-        generated_center /= recipe.proxy_mass;
-        generated_velocity /= recipe.proxy_mass;
-        Vec3 position_shift = center - generated_center;
-        Vec3 velocity_shift = center_velocity - generated_velocity;
-        for (int planet : slots) {
-            int body = NUM_STARS + planet;
-            positions[body] += position_shift;
-            velocities[body] += velocity_shift;
-            forget_history(body);
-        }
-        masses[proxy_body] = 0.0;
-        body_active[proxy_body] = 0;
+        // Generate moons around their parent planets.
+const double total_moon_mass_budget = recipe.proxy_mass - assigned_mass;
+
+for (int planet : slots) {
+    const int planet_body = NUM_STARS + planet;
+    const auto& moons = planet_moon_indices[planet];
+
+    if (moons.empty())
+        continue;
+
+    const double parent_mass = masses[planet_body];
+
+    const double moon_mass_per_body =
+        total_moon_mass_budget *
+        (parent_mass / assigned_mass) /
+        static_cast<double>(moons.size());
+
+    const double hill_radius =
+        planet_orbit_radii[planet] *
+        std::cbrt(parent_mass / (3.0 * system_mass));
+
+    // Accumulate the moon system's mass-weighted relative offsets.
+    Vec3 weighted_position_offset;
+    Vec3 weighted_velocity_offset;
+    double total_moon_mass = 0.0;
+
+    // Keep the planet's original system-level state as the barycentre reference.
+    const Vec3 parent_reference_position = positions[planet_body];
+    const Vec3 parent_reference_velocity = velocities[planet_body];
+
+    for (size_t moon_orbit = 0; moon_orbit < moons.size(); ++moon_orbit) {
+        const int moon = moons[moon_orbit];
+        const int moon_body = NUM_STARS + NUM_PLANETS + moon;
+
+    const double moon_radius =
+        std::max(3.0 * collision_radii[planet_body],
+                 (0.18 + 0.18 * static_cast<double>(moon_orbit)) * hill_radius);
+
+        const double angle = rng.uniform(0.0, 2.0 * PI);
+
+        // Construct an orbital plane using the planet's rotation axis.
+        Vec3 normal = rotation_axes[planet_body];
+
+        Vec3 reference = std::abs(normal.y) < 0.9
+                             ? Vec3{0.0, 1.0, 0.0}
+                             : Vec3{1.0, 0.0, 0.0};
+
+        Vec3 tangent = cross(normal, reference);
+        tangent /= norm(tangent);
+
+        Vec3 bitangent = cross(normal, tangent);
+
+        Vec3 radial =
+            std::cos(angle) * tangent +
+            std::sin(angle) * bitangent;
+
+        Vec3 orbital_direction = cross(normal, radial);
+
+        const double orbital_speed =
+            std::sqrt(G * (parent_mass + moon_mass_per_body) /
+                      moon_radius);
+
+        // Relative position and velocity with respect to the parent.
+        const Vec3 relative_position = moon_radius * radial;
+        const Vec3 relative_velocity = orbital_speed * orbital_direction;
+
+        moon_masses[moon] = moon_mass_per_body;
+        moon_densities[moon] = rng.uniform(2.0, 5.0);
+        moon_orbit_radii[moon] = moon_radius;
+        moon_rotation_period_hours[moon] = rng.uniform(10.0, 80.0);
+
+        masses[moon_body] = moon_mass_per_body;
+        densities[moon_body] = moon_densities[moon];
+
+        body_active[moon_body] = 1;
+        body_is_proxy[moon_body] = 0;
+
+        body_names[moon_body] =
+            cyberpunk_moon_name(planet_names[planet], static_cast<int>(moon_orbit));
+        moon_types[moon] = "rocky";
+
+        rotation_period_years[moon_body] =
+            moon_rotation_period_hours[moon] / (24.0 * DAYS_PER_YEAR);
+
+        rotation_axes[moon_body] = normal;
+        rotation_phases[moon_body] = rng.uniform(0.0, 2.0 * PI);
+        body_seeds[moon_body] = rng.uniform(0.0, 100.0);
+
+        collision_radii[moon_body] =
+            sphere_radius_au(moon_mass_per_body, moon_densities[moon]);
+
+        const double radius_km =
+            collision_radii[moon_body] * AU_METERS / 1000.0;
+
+        volumes_km3[moon_body] =
+            (4.0 / 3.0) * PI *
+            radius_km * radius_km * radius_km;
+
+       // Moon appearance.
+        moon_colors[moon] = Rgb{0.72, 0.72, 0.68};
+        body_is_star[moon_body] = 0.0;
+        body_is_gas[moon_body] = 0.0;
+        body_oblateness[moon_body] = 0.0;
+        body_roughness[moon_body] = rng.uniform(0.03, 0.10);
+        refresh_moon_appearance(moon);
+
+        // Accumulate the recoil required to keep the combined barycentre fixed.
+        weighted_position_offset +=
+            moon_mass_per_body * relative_position;
+
+        weighted_velocity_offset +=
+            moon_mass_per_body * relative_velocity;
+
+        total_moon_mass += moon_mass_per_body;
+
+        // Temporarily store the relative offsets.
+        moon_positions[moon] = relative_position;
+        moon_velocities[moon] = relative_velocity;
+
+        forget_history(moon_body);
+    }
+
+
+
+    // Shift the parent so the planet-plus-moons barycentre remains at
+    // the original planet state.
+    const double combined_mass = parent_mass + total_moon_mass;
+
+    positions[planet_body] =
+        parent_reference_position -
+        weighted_position_offset / combined_mass;
+
+    velocities[planet_body] =
+        parent_reference_velocity -
+        weighted_velocity_offset / combined_mass;
+
+    // Place each moon relative to the recoiling parent.
+    for (int moon : moons) {
+        const int moon_body = NUM_STARS + NUM_PLANETS + moon;
+
+        positions[moon_body] =
+            positions[planet_body] + moon_positions[moon];
+
+        velocities[moon_body] =
+            velocities[planet_body] + moon_velocities[moon];
+
+        moon_positions[moon] = positions[moon_body];
+        moon_velocities[moon] = velocities[moon_body];
+    }
+
+    forget_history(planet_body);
+}
+ Vec3 generated_center, generated_velocity;
+
+// Include planets.
+    for (int planet : slots) {
+    const int body = NUM_STARS + planet;
+    generated_center += masses[body] * positions[body];
+    generated_velocity += masses[body] * velocities[body];
+}
+
+// Include moons.
+    for (int planet : slots) {
+      for (int moon : planet_moon_indices[planet]) {
+        const int body = NUM_STARS + NUM_PLANETS + moon;
+        generated_center += masses[body] * positions[body];
+        generated_velocity += masses[body] * velocities[body];
+    }
+}
+
+// The total mass is still recipe.proxy_mass.
+generated_center /= recipe.proxy_mass;
+generated_velocity /= recipe.proxy_mass;
+
+const Vec3 position_shift = center - generated_center;
+const Vec3 velocity_shift = center_velocity - generated_velocity;
+
+// Apply the same correction to planets and moons.
+for (int planet : slots) {
+    const int body = NUM_STARS + planet;
+
+    positions[body] += position_shift;
+    velocities[body] += velocity_shift;
+
+    forget_history(body);
+
+    for (int moon : planet_moon_indices[planet]) {
+        const int moon_body = NUM_STARS + NUM_PLANETS + moon;
+
+        positions[moon_body] += position_shift;
+        velocities[moon_body] += velocity_shift;
+
+        moon_positions[moon] = positions[moon_body];
+        moon_velocities[moon] = velocities[moon_body];
+
+        forget_history(moon_body);
+    }
+}
+
+        // The proxy shared Planet 1's slot; generation has replaced it with the real planet.
         body_is_proxy[proxy_body] = 0;
-        body_names[proxy_body].clear();
-        forget_history(proxy_body);
         system_generated[system_index] = 1;
     }
 
     streamed_state_changed = true;
+    if (atmospheres_initialized) rebuild_atmospheres();
     invalidate_physics_cache();
 }
 
@@ -1097,11 +1791,124 @@ static void stream_system_planets(int system_index, bool generate) {
 // GRAVITY
 // ============================================================
 
-static int active_relativistic_system = -1;
 static void update_active_relativistic_system();
 
+static constexpr double SPH_GAMMA = 5.0 / 3.0;
+static constexpr double BOLTZMANN_CONSTANT = 1.380649e-23;
+static constexpr double MEAN_PARTICLE_MASS = 0.6 * 1.67262192369e-27;
+static const double CODE_VELOCITY_METERS_PER_SECOND = AU_METERS / (DAYS_PER_YEAR * 86400.0);
+
+static double specific_internal_energy_for_temperature(double temperature_kelvin) {
+    return BOLTZMANN_CONSTANT * temperature_kelvin /
+           ((SPH_GAMMA - 1.0) * MEAN_PARTICLE_MASS *
+            CODE_VELOCITY_METERS_PER_SECOND * CODE_VELOCITY_METERS_PER_SECOND);
+}
+
+static double temperature_for_specific_internal_energy(double specific_internal_energy) {
+    return specific_internal_energy * CODE_VELOCITY_METERS_PER_SECOND *
+           CODE_VELOCITY_METERS_PER_SECOND * (SPH_GAMMA - 1.0) * MEAN_PARTICLE_MASS /
+           BOLTZMANN_CONSTANT;
+}
+
+static SphResult evaluate_debris_sph(const Vec3s& pos, const Vec3s& vel) {
+    Doubles specific_internal_energy(pos.size(), 0.0);
+    Doubles smoothing_lengths(pos.size(), 0.0);
+    Doubles vapor_fraction(pos.size(), 0.0);
+    std::vector<unsigned char> fluid(pos.size(), 0);
+    for (int slot = 0; slot < MAX_DEBRIS_BODIES; ++slot) {
+        const int body = debris_body_index(slot);
+        const auto& thermal = debris_thermal_state[static_cast<size_t>(slot)];
+        if (!body_active[body] || thermal.vapor_fraction <= 0.0 || masses[body] <= 0.0) continue;
+        fluid[static_cast<size_t>(body)] = 1;
+        specific_internal_energy[static_cast<size_t>(body)] =
+            std::max(thermal.specific_internal_energy, specific_internal_energy_for_temperature(300.0));
+        smoothing_lengths[static_cast<size_t>(body)] =
+            std::max({thermal.smoothing_length_au, 2.0 * collision_radii[body], 1e-12});
+        vapor_fraction[static_cast<size_t>(body)] = std::clamp(thermal.vapor_fraction, 0.0, 1.0);
+    }
+    return evaluate_sph(pos, vel, masses, specific_internal_energy, smoothing_lengths, fluid, SPH_GAMMA,
+                        1.0, vapor_fraction);
+}
+
+static double debris_sph_cfl_timestep(const Vec3s& pos, const Vec3s& vel) {
+    const SphResult sph = evaluate_debris_sph(pos, vel);
+    double limit = std::numeric_limits<double>::infinity();
+    for (int first_slot = 0; first_slot < MAX_DEBRIS_BODIES; ++first_slot) {
+        const int first = debris_body_index(first_slot);
+        const auto& first_state = debris_thermal_state[static_cast<size_t>(first_slot)];
+        if (!body_active[first] || first_state.vapor_fraction <= 0.0) continue;
+        const double first_h =
+            std::max({first_state.smoothing_length_au, 2.0 * collision_radii[first], 1e-12});
+        const double first_sound = std::sqrt(std::max(
+            0.0, SPH_GAMMA * sph.pressure[static_cast<size_t>(first)] /
+                     sph.density[static_cast<size_t>(first)]));
+        double signal_speed = 0.0;
+        bool has_neighbor = false;
+        for (int second_slot = 0; second_slot < MAX_DEBRIS_BODIES; ++second_slot) {
+            if (second_slot == first_slot) continue;
+            const int second = debris_body_index(second_slot);
+            const auto& second_state = debris_thermal_state[static_cast<size_t>(second_slot)];
+            if (!body_active[second] || second_state.vapor_fraction <= 0.0) continue;
+            const double second_h =
+                std::max({second_state.smoothing_length_au, 2.0 * collision_radii[second], 1e-12});
+            if (norm(pos[first] - pos[second]) > first_h + second_h) continue;
+            has_neighbor = true;
+            const double second_sound = std::sqrt(std::max(
+                0.0, SPH_GAMMA * sph.pressure[static_cast<size_t>(second)] /
+                         sph.density[static_cast<size_t>(second)]));
+            signal_speed =
+                std::max(signal_speed, norm(vel[first] - vel[second]) + first_sound + second_sound);
+        }
+        if (has_neighbor && signal_speed > 0.0)
+            limit = std::min(limit, 0.25 * first_h / signal_speed);
+    }
+    return limit;
+}
+
+static void advance_debris_internal_energy(double elapsed, const Doubles& start_rates,
+                                          const Doubles& end_rates) {
+    if (!(elapsed > 0.0)) return;
+    if (start_rates.size() != masses.size() || end_rates.size() != masses.size())
+        throw std::invalid_argument("SPH energy integration requires matching rate and body arrays");
+    const double floor_energy = specific_internal_energy_for_temperature(300.0);
+    for (int slot = 0; slot < MAX_DEBRIS_BODIES; ++slot) {
+        const int body = debris_body_index(slot);
+        auto& thermal = debris_thermal_state[static_cast<size_t>(slot)];
+        if (!body_active[body] || thermal.vapor_fraction <= 0.0) continue;
+        const double energy_rate = 0.5 * (start_rates[static_cast<size_t>(body)] +
+                                          end_rates[static_cast<size_t>(body)]);
+        if (!std::isfinite(energy_rate))
+            throw std::runtime_error("SPH produced a non-finite internal-energy rate");
+        const double updated_energy = thermal.specific_internal_energy + elapsed * energy_rate;
+        if (updated_energy < floor_energy)
+            thermal_floor_energy_added += masses[body] * (floor_energy - updated_energy);
+        thermal.specific_internal_energy = std::max(floor_energy, updated_energy);
+    }
+}
+
+static void place_collision_pair_at_contact(const CollisionEvent& impact) {
+    const int first = impact.first, second = impact.second;
+    const double total_mass = masses[first] + masses[second];
+    Vec3 normal = positions[first] - positions[second];
+    const double separation = norm(normal);
+    if (separation > 0.0) normal /= separation;
+    else {
+        normal = impact.relative_velocity;
+        const double speed = norm(normal);
+        normal = speed > 0.0 ? normal / speed : Vec3{1.0, 0.0, 0.0};
+    }
+
+    const Vec3 center = (masses[first] * positions[first] + masses[second] * positions[second]) / total_mass;
+    const double contact_distance = collision_radii[first] + collision_radii[second];
+    positions[first] = center + normal * (contact_distance * masses[second] / total_mass);
+    positions[second] = center - normal * (contact_distance * masses[first] / total_mass);
+}
+
 static Vec3s acceleration_now(const Vec3s& pos, const Vec3s& vel) {
-    return acceleration(pos, vel, masses, collision_radii, active_relativistic_bodies, &body_active);
+    Vec3s total = acceleration(pos, vel, masses, collision_radii, active_relativistic_bodies, &body_active);
+    SphResult hydro = evaluate_debris_sph(pos, vel);
+    total += hydro.acceleration;
+    return total;
 }
 static std::optional<Vec3s> cached_acceleration;
 static bool diagnostics_rebaseline = true;
@@ -1119,12 +1926,19 @@ static void invalidate_physics_cache() {
 // ============================================================
 
 static std::string integrator_name = "Velocity Verlet (2nd order)";
-static const std::vector<std::string> TIMESTEP_OPTIONS = {"1e-06", "3e-06", "1e-05", "3e-05", "1e-04"};
+static const std::vector<std::string> TIMESTEP_OPTIONS = {
+    "1e-07", "3e-07", "1e-06", "3e-06", "1e-05", "3e-05", "1e-04"};
 
 static void set_paused(bool value);
 static void show_status(const std::string& message);
+static void record_history();
+static void focus_on_collision(int first_body, int second_body);
 
 static void set_integrator(const std::string& value) {
+    if (value == "Yoshida (4th order, symplectic)") {
+        show_status("Yoshida is unavailable while dissipative 2.5PN radiation reaction is enabled.");
+        return;
+    }
     integrator_name = value;
     invalidate_physics_cache();
 }
@@ -1134,30 +1948,910 @@ static void set_timestep(const std::string& value) {
     invalidate_physics_cache();
 }
 
-// Advance one DT; on a collision, undo the step, pause and return false.
-static bool physics_step() {
-    Vec3s previous_positions = positions;
-    Vec3s previous_velocities = velocities;
+static int debris_body_index(int slot) { return NUM_BODIES + slot; }
 
-    update_active_relativistic_system();
-    Vec3s a0 = cached_acceleration ? *cached_acceleration : acceleration_now(positions, velocities);
-    static const AccelFn accel = [](const Vec3s& p, const Vec3s& v) { return acceleration_now(p, v); };
-    std::optional<Vec3s> a_end = find_integrator(integrator_name)(positions, velocities, DT, a0, accel);
+static Vec3 body_spin_angular_momentum(int body) {
+    if (body >= NUM_BODIES) return debris_spin[static_cast<size_t>(body - NUM_BODIES)];
+    if (!(masses[body] > 0.0) || !(collision_radii[body] > 0.0) ||
+        !(rotation_period_years[body] > 0.0))
+        return {};
+    const double moment_of_inertia = 0.4 * masses[body] * collision_radii[body] * collision_radii[body];
+    const double angular_speed = 2.0 * PI / rotation_period_years[body];
+    return moment_of_inertia * angular_speed * rotation_axes[body];
+}
 
-    auto collision = detect_collision(positions, previous_positions, collision_radii, &body_active, &body_is_proxy);
-    if (collision) {
-        positions = previous_positions;
-        velocities = previous_velocities;
-        cached_acceleration = a0;
-        const std::string& body_a = body_names[collision->first];
-        const std::string& body_b = body_names[collision->second];
-        set_paused(true);
-        show_status("Collision: " + body_a + " and " + body_b + ". Paused before overlap.");
-        return false;
+static double tracked_energy() {
+    Conserved state = conserved_quantities(positions, velocities, masses, collision_radii);
+    double energy = state.energy + radiated_energy - thermal_floor_energy_added;
+    for (int body = 0; body < NUM_BODIES; ++body) {
+        if (!body_active[body] || body_is_proxy[body]) continue;
+        const Vec3 spin = body_spin_angular_momentum(body);
+        const double inertia = 0.4 * masses[body] * collision_radii[body] * collision_radii[body];
+        if (inertia > 0.0) energy += dot(spin, spin) / (2.0 * inertia);
+        energy += masses[body] * body_specific_internal_energy[body];
+    }
+    for (int slot = 0; slot < MAX_DEBRIS_BODIES; ++slot) {
+        const int body = debris_body_index(slot);
+        if (!body_active[body]) continue;
+        const Vec3 spin = debris_spin[static_cast<size_t>(slot)];
+        const double inertia = 0.4 * masses[body] * collision_radii[body] * collision_radii[body];
+        if (inertia > 0.0) energy += dot(spin, spin) / (2.0 * inertia);
+        energy += masses[body] * debris_thermal_state[static_cast<size_t>(slot)].specific_internal_energy;
+    }
+    return energy;
+}
+
+static int active_collision_energy_recipient(int body) {
+    for (int depth = 0; depth < NUM_BODIES; ++depth) {
+        if (body < 0 || body >= static_cast<int>(masses.size())) return -1;
+        if (body_active[body] && masses[body] > 0.0) return body;
+        if (body >= NUM_BODIES || body >= static_cast<int>(body_merged_into.size()) ||
+            body_merged_into[body] < 0)
+            return -1;
+        body = body_merged_into[body];
+    }
+    return -1;
+}
+
+static double stored_internal_energy(int body) {
+    if (body < NUM_BODIES) return masses[body] * body_specific_internal_energy[body];
+    const int slot = body - NUM_BODIES;
+    return masses[body] * debris_thermal_state[static_cast<size_t>(slot)].specific_internal_energy;
+}
+
+static void change_specific_internal_energy(int body, double delta) {
+    if (body < NUM_BODIES) {
+        body_specific_internal_energy[body] = std::max(0.0, body_specific_internal_energy[body] + delta);
+        return;
+    }
+    auto& thermal = debris_thermal_state[static_cast<size_t>(body - NUM_BODIES)];
+    thermal.specific_internal_energy = std::max(0.0, thermal.specific_internal_energy + delta);
+    thermal.temperature_kelvin =
+        std::max(0.0, temperature_for_specific_internal_energy(thermal.specific_internal_energy));
+}
+
+static void account_collision_energy(double energy_before, const CollisionEvent& impact) {
+    const double energy_change = energy_before - tracked_energy();
+    if (!std::isfinite(energy_change))
+        throw std::runtime_error("Collision produced a non-finite energy change.");
+    if (energy_change == 0.0) return;
+
+    std::vector<int> recipients;
+    for (int body : {impact.first, impact.second}) {
+        const int recipient = active_collision_energy_recipient(body);
+        if (recipient >= 0 && std::find(recipients.begin(), recipients.end(), recipient) == recipients.end())
+            recipients.push_back(recipient);
     }
 
-    cached_acceleration = a_end;
+    double applied_change = 0.0;
+    if (energy_change > 0.0 && !recipients.empty()) {
+        double total_mass = 0.0;
+        for (int body : recipients) total_mass += masses[body];
+        for (int body : recipients) change_specific_internal_energy(body, energy_change / total_mass);
+        applied_change = energy_change;
+    } else if (energy_change < 0.0) {
+        double remaining = -energy_change;
+        for (int body : recipients) {
+            const double available = stored_internal_energy(body);
+            const double removed = std::min(remaining, available);
+            if (removed > 0.0) {
+                change_specific_internal_energy(body, -removed / masses[body]);
+                remaining -= removed;
+            }
+        }
+        applied_change = energy_change + remaining;
+    }
+    collision_energy_residual += energy_change - applied_change;
+}
+
+static void deactivate_collision_body(int body, int survivor) {
+    if (body < NUM_BODIES) {
+        body_names[body] += " (merged into " + body_names[survivor] + ")";
+        body_merged_into[body] = survivor;
+    } else {
+        debris_spin[static_cast<size_t>(body - NUM_BODIES)] = Vec3{};
+        debris_thermal_state[static_cast<size_t>(body - NUM_BODIES)] = DebrisThermalState{};
+    }
+    body_active[body] = 0;
+    body_is_proxy[body] = 0;
+    masses[body] = 0.0;
+    densities[body] = 0.0;
+    volumes_km3[body] = 0.0;
+    collision_radii[body] = 0.0;
+    positions[body] = Vec3{};
+    velocities[body] = Vec3{};
+    if (body < NUM_BODIES) {
+        rotation_period_years[body] = 1.0;
+        rotation_phases[body] = 0.0;
+        rotation_axes[body] = Vec3{};
+    }
+}
+
+static void update_debris_thermal_state(double elapsed) {
+    if (!(elapsed > 0.0)) return;
+    constexpr double cooling_time_years = 0.05;
+    constexpr double condensation_time_years = 0.2;
+    const double cooling = std::exp(-elapsed / cooling_time_years);
+    for (int slot = 0; slot < MAX_DEBRIS_BODIES; ++slot) {
+        const int body = debris_body_index(slot);
+        if (!body_active[body]) continue;
+        auto& thermal = debris_thermal_state[static_cast<size_t>(slot)];
+        const double floor_energy = specific_internal_energy_for_temperature(300.0);
+        const double old_energy = thermal.specific_internal_energy;
+        const double cooled_energy =
+            floor_energy + std::max(old_energy - floor_energy, 0.0) * cooling;
+        if (cooled_energy <= old_energy)
+            radiated_energy += masses[body] * (old_energy - cooled_energy);
+        else
+            thermal_floor_energy_added += masses[body] * (cooled_energy - old_energy);
+        thermal.specific_internal_energy = cooled_energy;
+        thermal.temperature_kelvin =
+            std::max(300.0, temperature_for_specific_internal_energy(thermal.specific_internal_energy));
+        const double coldness = std::clamp((16000.0 - thermal.temperature_kelvin) / 12000.0, 0.0, 1.0);
+        thermal.vapor_fraction *= std::exp(-elapsed * coldness / condensation_time_years);
+        const double density =
+            thermal.condensed_density * (1.0 - 0.95 * thermal.vapor_fraction);
+        densities[body] = std::max(0.01, density);
+        collision_radii[body] = sphere_radius_au(masses[body], densities[body]);
+        volumes_km3[body] = volume_km3_for_radius(collision_radii[body]);
+    }
+}
+
+static double body_gas_fraction(int body) {
+    if (body < 0 || body >= static_cast<int>(masses.size())) return 0.0;
+    if (body < NUM_BODIES) return std::clamp(body_is_gas[body], 0.0, 1.0);
+    return std::clamp(debris_thermal_state[static_cast<size_t>(body - NUM_BODIES)].vapor_fraction, 0.0, 1.0);
+}
+
+static int collision_system_index(int first, int second) {
+    const auto system_for = [](int body) {
+        if (body < NUM_BODIES)
+            return body_system.size() == static_cast<size_t>(NUM_BODIES) ? body_system[body] : -1;
+        const int slot = body - NUM_BODIES;
+        return slot < MAX_DEBRIS_BODIES
+                   ? debris_thermal_state[static_cast<size_t>(slot)].system_index
+                   : -1;
+    };
+    const int first_system = system_for(first);
+    return first_system >= 0 ? first_system : system_for(second);
+}
+
+static CollisionMaterial collision_material(int body) {
+    if (body < NUM_BODIES && body_is_star[body] > 0.5) return CollisionMaterial::Stellar;
+    if (body_gas_fraction(body) > 0.5) return CollisionMaterial::Gas;
+    return CollisionMaterial::Rocky;
+}
+
+static void age_collision_visuals(double elapsed) {
+    if (!(elapsed > 0.0)) return;
+    const double fade = std::exp(-elapsed / 0.00025);
+    for (auto& visual : collision_visual_state) {
+        visual.deformation *= fade;
+        visual.heat *= fade;
+        if (visual.deformation < 1e-4 && visual.heat < 1e-4)
+            visual = CollisionVisualState{};
+    }
+}
+
+static void set_collision_visual(int body, Vec3 world_axis, double contact_phase, double energy_ratio,
+                                 double specific_energy, CollisionMaterial material) {
+    if (body < 0 || body >= NUM_BODIES) return;
+    const double axis_length = norm(rotation_axes[body]);
+    Vec3 spin_axis = axis_length > 0.0 ? rotation_axes[body] / axis_length : Vec3{0.0, 0.0, 1.0};
+    double direction_length = norm(world_axis);
+    if (!(direction_length > 0.0)) world_axis = {1.0, 0.0, 0.0};
+    else world_axis /= direction_length;
+    const double c = std::cos(contact_phase);
+    const double s = std::sin(contact_phase);
+    Vec3 local_axis = world_axis * c - cross(spin_axis, world_axis) * s +
+                      spin_axis * dot(spin_axis, world_axis) * (1.0 - c);
+    const double local_length = norm(local_axis);
+    if (local_length > 0.0) local_axis /= local_length;
+
+    constexpr double velocity_unit =
+        AU_METERS / (DAYS_PER_YEAR * 86400.0);
+    const double energy_joules_per_kg = specific_energy * velocity_unit * velocity_unit;
+    const double heat_scale = material == CollisionMaterial::Stellar
+                                  ? 5e7
+                                  : material == CollisionMaterial::Gas ? 5e5 : 8e6;
+    collision_visual_state[body] = {
+        local_axis,
+        std::clamp(0.12 + 0.18 * std::sqrt(std::max(energy_ratio, 0.0)), 0.10, 0.65),
+        std::clamp(0.65 * energy_joules_per_kg / heat_scale, 0.02, 1.0)};
+}
+
+static void set_pending_collision_visuals(const CollisionEvent& impact, double collision_time,
+                                          double wall_elapsed) {
+    const int first = impact.first, second = impact.second;
+    const CollisionMaterial first_material = collision_material(first);
+    const CollisionMaterial second_material = collision_material(second);
+    const CollisionAssessment assessment =
+        assess_collision(masses[first], masses[second], collision_radii[first], collision_radii[second],
+                         norm(impact.relative_velocity), impact.impact_parameter,
+                         collision_disruption_scale(first_material, second_material));
+
+    Vec3 axis = positions[first] - positions[second];
+    const double axis_length = norm(axis);
+    if (axis_length > 0.0) axis /= axis_length;
+    else axis = {1.0, 0.0, 0.0};
+
+    const auto apply_visual = [&](int body, Vec3 impact_axis, CollisionMaterial material) {
+        if (body >= NUM_BODIES) return;
+        const double phase =
+            rotation_phases[body] + 2.0 * PI * collision_time / rotation_period_years[body];
+        set_collision_visual(body, impact_axis, phase, assessment.energy_ratio,
+                             assessment.specific_energy, material);
+        auto& visual = collision_visual_state[body];
+        const double phase_offset = body_seeds[body];
+        const double compression = 0.75 + 0.25 * std::sin(14.0 * wall_elapsed + phase_offset);
+        const double heat_pulse = 0.35 + 0.65 * (0.5 + 0.5 *
+            std::sin(29.0 * wall_elapsed + phase_offset * 1.7));
+        visual.deformation *= std::exp(-0.7 * wall_elapsed) * compression;
+        visual.heat *= std::exp(-0.9 * wall_elapsed) * heat_pulse;
+    };
+    apply_visual(first, -axis, first_material);
+    apply_visual(second, axis, second_material);
+}
+
+static void resolve_hit_and_run(const CollisionEvent& impact, const CollisionAssessment& assessment,
+                                double collision_time) {
+    const int first = impact.first, second = impact.second;
+    const double first_mass = masses[first], second_mass = masses[second];
+    const double total_mass = first_mass + second_mass;
+    Vec3 normal = positions[first] - positions[second];
+    double separation = norm(normal);
+    if (!(separation > 0.0)) {
+        normal = impact.relative_velocity;
+        separation = norm(normal);
+    }
+    if (!(separation > 0.0)) normal = {1.0, 0.0, 0.0};
+    else normal /= separation;
+
+    const Vec3 center = (first_mass * positions[first] + second_mass * positions[second]) / total_mass;
+    const double contact_separation = (collision_radii[first] + collision_radii[second]) * (1.0 + 1e-6);
+    positions[first] = center + normal * (contact_separation * second_mass / total_mass);
+    positions[second] = center - normal * (contact_separation * first_mass / total_mass);
+
+    const double incoming_normal_speed = dot(velocities[first] - velocities[second], normal);
+    if (incoming_normal_speed < 0.0) {
+        const double restitution = std::clamp(0.82 - 0.10 * assessment.energy_ratio, 0.35, 0.82);
+        const PairVelocity response =
+            hit_and_run_response(first_mass, second_mass, velocities[first], velocities[second], normal, restitution);
+        velocities[first] = response.first;
+        velocities[second] = response.second;
+    }
+
+    for (int body : {first, second}) {
+        if (body < NUM_BODIES) {
+            const double contact_phase =
+                rotation_phases[body] + 2.0 * PI * collision_time / rotation_period_years[body];
+            set_collision_visual(body, normal, contact_phase, assessment.energy_ratio,
+                                 assessment.specific_energy, collision_material(body));
+            forget_history(body);
+        }
+    }
+    streamed_state_changed = true;
+    cached_acceleration.reset();
+    show_status("Hit-and-run: both bodies survived (Q/Q* = " + fmt("%.2f).", assessment.energy_ratio));
+}
+
+static bool fragment_collision_bodies(const CollisionEvent& impact, double collision_time,
+                                      const CollisionAssessment& assessment, uint64_t event_serial) {
+    std::vector<int> free_slots;
+    for (int slot = 0; slot < MAX_DEBRIS_BODIES; ++slot)
+        if (!body_active[debris_body_index(slot)]) free_slots.push_back(slot);
+    const int requested_fragments =
+        std::clamp(assessment.debris_count + static_cast<int>(std::lround(3.0 * impact.impact_parameter)),
+                   8, MAX_DEBRIS_PER_IMPACT);
+    const int debris_count =
+        std::min({requested_fragments, MAX_DEBRIS_PER_IMPACT, static_cast<int>(free_slots.size())});
+    if (debris_count == 0) return false;
+
+    const int first = impact.first, second = impact.second;
+    const double first_mass = masses[first], second_mass = masses[second];
+    const double total_mass = first_mass + second_mass;
+    int survivor = first;
+    if (first < NUM_BODIES && second >= NUM_BODIES)
+        survivor = first;
+    else if (second < NUM_BODIES && first >= NUM_BODIES)
+        survivor = second;
+    else if (first < NUM_STARS && second >= NUM_STARS)
+        survivor = first;
+    else if (second < NUM_STARS && first >= NUM_STARS)
+        survivor = second;
+    else if (second_mass > first_mass)
+        survivor = second;
+    const int absorbed = survivor == first ? second : first;
+    const std::string survivor_name =
+        survivor < NUM_BODIES && !body_names[survivor].empty() ? body_names[survivor] : "body";
+    const double survivor_angle =
+        survivor < NUM_BODIES
+            ? rotation_phases[survivor] + 2.0 * PI * collision_time / rotation_period_years[survivor]
+            : 0.0;
+    const uint64_t event_time = static_cast<uint64_t>(std::llround(std::fabs(collision_time) * 1e9));
+    Rng rng((static_cast<uint64_t>(first + 1) << 32) ^ static_cast<uint64_t>(second + 1) ^ event_time ^
+            (event_serial * 0xd6e8feb86659fd93ULL) ^ 0x9e3779b97f4a7c15ULL);
+    const double gas_mass = first_mass * body_gas_fraction(first) + second_mass * body_gas_fraction(second);
+    const double surface_mass = (first < NUM_BODIES ? first_mass : 0.0) +
+                               (second < NUM_BODIES ? second_mass : 0.0);
+    const double remnant_roughness =
+        surface_mass > 0.0
+            ? ((first < NUM_BODIES ? first_mass * body_roughness[first] : 0.0) +
+               (second < NUM_BODIES ? second_mass * body_roughness[second] : 0.0)) /
+                  surface_mass
+            : 0.0;
+    const double remnant_oblateness =
+        surface_mass > 0.0
+            ? ((first < NUM_BODIES ? first_mass * body_oblateness[first] : 0.0) +
+               (second < NUM_BODIES ? second_mass * body_oblateness[second] : 0.0)) /
+                  surface_mass
+            : 0.0;
+    const double remnant_fraction =
+        std::clamp(assessment.largest_remnant_fraction * rng.uniform(0.9, 1.1), 0.05, 0.95);
+    const double vaporized_fraction =
+        std::clamp(std::max(assessment.vaporized_fraction * rng.uniform(0.85, 1.15),
+                            0.75 * gas_mass / total_mass),
+                   0.0, 0.80);
+    const auto surface_color = [](int body) {
+        return body < NUM_BODIES
+                   ? body_colors[body]
+                   : debris_thermal_state[static_cast<size_t>(body - NUM_BODIES)].surface_color;
+    };
+    const Rgb first_color = surface_color(first), second_color = surface_color(second);
+    Rgb fragment_base_color{};
+    for (int channel = 0; channel < 3; ++channel)
+        fragment_base_color[channel] =
+            (first_mass * first_color[channel] + second_mass * second_color[channel]) / total_mass;
+
+    double first_volume = volumes_km3[first];
+    double second_volume = volumes_km3[second];
+    if (!(first_volume > 0.0)) first_volume = volume_km3_for_radius(collision_radii[first]);
+    if (!(second_volume > 0.0)) second_volume = volume_km3_for_radius(collision_radii[second]);
+    const double total_volume = first_volume + second_volume;
+    if (!(total_volume > 0.0) || !std::isfinite(total_volume))
+        throw std::runtime_error("fragmentation produced an invalid parent volume");
+
+    const Vec3 center = (first_mass * positions[first] + second_mass * positions[second]) / total_mass;
+    const Vec3 center_velocity = (first_mass * velocities[first] + second_mass * velocities[second]) / total_mass;
+    const Vec3 relative_position = positions[first] - positions[second];
+    const Vec3 relative_velocity = velocities[first] - velocities[second];
+    Vec3 impact_normal = relative_position;
+    const double impact_normal_length = norm(impact_normal);
+    impact_normal = impact_normal_length > 0.0 ? impact_normal / impact_normal_length : Vec3{0.0, 0.0, 1.0};
+    Vec3 incoming_direction = relative_velocity;
+    const double incoming_speed = norm(incoming_direction);
+    incoming_direction = incoming_speed > 0.0 ? incoming_direction / incoming_speed : -impact_normal;
+    Vec3 tangent_direction = incoming_direction - dot(incoming_direction, impact_normal) * impact_normal;
+    const double tangent_length = norm(tangent_direction);
+    if (tangent_length > 1e-12) tangent_direction /= tangent_length;
+    else {
+        const Vec3 helper = std::fabs(impact_normal.y) < 0.9 ? Vec3{0.0, 1.0, 0.0} : Vec3{1.0, 0.0, 0.0};
+        tangent_direction = cross(impact_normal, helper);
+        tangent_direction /= norm(tangent_direction);
+    }
+    const double reduced_mass = first_mass * second_mass / total_mass;
+    const Vec3 incoming_angular_momentum =
+        body_spin_angular_momentum(first) + body_spin_angular_momentum(second) +
+        reduced_mass * cross(relative_position, relative_velocity);
+
+    const double remnant_mass = total_mass * remnant_fraction;
+    const double ejecta_mass = total_mass - remnant_mass;
+    std::vector<double> fragment_masses(static_cast<size_t>(debris_count));
+    double weight_sum = 0.0;
+    const double mass_slope = rng.uniform(1.65, 1.95);
+    for (int i = 0; i < debris_count; ++i) weight_sum += 1.0 / std::pow(i + 1.0, mass_slope);
+    for (int i = 0; i < debris_count; ++i)
+        fragment_masses[static_cast<size_t>(i)] = ejecta_mass / weight_sum / std::pow(i + 1.0, mass_slope);
+
+    Vec3s offsets(static_cast<size_t>(debris_count));
+    Vec3s velocity_offsets(static_cast<size_t>(debris_count));
+    const double impact_obliquity = impact.impact_parameter;
+    const double spawn_radius = (collision_radii[first] + collision_radii[second]) *
+                                (1.8 + 0.35 * std::sqrt(assessment.energy_ratio) +
+                                 0.35 * impact_obliquity);
+    Vec3 ejection_axis = -impact_normal * 0.65 + incoming_direction * 0.35 +
+                         tangent_direction * (0.8 * impact_obliquity);
+    const double ejection_length = norm(ejection_axis);
+    ejection_axis = ejection_length > 1e-12 ? ejection_axis / ejection_length : -impact_normal;
+    const Vec3 basis_helper = std::fabs(ejection_axis.y) < 0.9 ? Vec3{0.0, 1.0, 0.0} : Vec3{1.0, 0.0, 0.0};
+    Vec3 basis_one = cross(ejection_axis, basis_helper);
+    basis_one /= norm(basis_one);
+    const Vec3 basis_two = cross(ejection_axis, basis_one);
+    for (int i = 0; i < debris_count; ++i) {
+        const double cos_theta = rng.uniform(-0.2 - 0.25 * impact_obliquity, 0.92);
+        const double azimuth = rng.uniform(0.0, 2.0 * PI);
+        const double sin_theta = std::sqrt(1.0 - cos_theta * cos_theta);
+        Vec3 direction = ejection_axis * cos_theta +
+                         (basis_one * std::cos(azimuth) + basis_two * std::sin(azimuth)) * sin_theta;
+        if (rng.uniform(0.0, 1.0) < 0.12) direction = -direction;
+        direction /= norm(direction);
+        offsets[static_cast<size_t>(i)] =
+            spawn_radius * rng.uniform(0.82, 1.28) * direction;
+        velocity_offsets[static_cast<size_t>(i)] =
+            direction * rng.uniform(0.65, 1.4) +
+            tangent_direction * (impact_obliquity * rng.uniform(-0.35, 0.35));
+    }
+
+    const double available_kinetic =
+        (0.45 - 0.18 * impact_obliquity) * 0.5 * reduced_mass *
+        dot(relative_velocity, relative_velocity);
+    const FragmentKinematics fragment_motion =
+        conserve_fragment_kinematics(remnant_mass, fragment_masses, offsets, velocity_offsets, available_kinetic);
+
+    masses[survivor] = remnant_mass;
+    volumes_km3[survivor] = total_volume * remnant_mass / total_mass;
+    positions[survivor] = center + fragment_motion.remnant_offset;
+    velocities[survivor] = center_velocity + fragment_motion.velocity_scale * fragment_motion.remnant_velocity_offset;
+    body_active[survivor] = 1;
+    body_is_proxy[survivor] = 0;
+    if (survivor < NUM_BODIES) {
+        body_names[survivor] = survivor_name + " remnant";
+        if (survivor >= NUM_STARS) {
+            body_is_gas[survivor] = std::clamp(gas_mass / total_mass, 0.0, 1.0);
+            body_roughness[survivor] = remnant_roughness;
+            body_oblateness[survivor] = remnant_oblateness;
+        }
+        update_body_physics(survivor);
+    }
+
+    const double base_density = total_mass * SOLAR_MASS_KG / (total_volume * 1e9) / 1000.0;
+    const double specific_internal_energy =
+        std::max(specific_internal_energy_for_temperature(300.0), 0.85 * assessment.specific_energy);
+    const double temperature = temperature_for_specific_internal_energy(specific_internal_energy);
+    Vec3 fragment_angular_momentum = fragment_motion.orbital_angular_momentum;
+    for (int i = 0; i < debris_count; ++i) {
+        const int slot = free_slots[static_cast<size_t>(i)];
+        const int body = debris_body_index(slot);
+        const double fragment_mass = fragment_masses[static_cast<size_t>(i)];
+        const double fragment_density = std::max(0.01, base_density * (1.0 - 0.95 * vaporized_fraction));
+        masses[body] = fragment_mass;
+        densities[body] = fragment_density;
+        collision_radii[body] = sphere_radius_au(fragment_mass, fragment_density);
+        volumes_km3[body] = volume_km3_for_radius(collision_radii[body]);
+        positions[body] = center + offsets[static_cast<size_t>(i)];
+        velocities[body] =
+            center_velocity + fragment_motion.velocity_scale * velocity_offsets[static_cast<size_t>(i)];
+        body_active[body] = 1;
+        body_is_proxy[body] = 0;
+        debris_spin[static_cast<size_t>(slot)] = Vec3{};
+        debris_thermal_state[static_cast<size_t>(slot)] =
+            {temperature, vaporized_fraction, base_density, specific_internal_energy,
+             std::max(spawn_radius * 0.75, 1e-12)};
+        auto& state = debris_thermal_state[static_cast<size_t>(slot)];
+        state.surface_color = fragment_base_color;
+        state.surface_seed = rng.uniform(0.0, 100.0);
+        state.spin_axis = {rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0)};
+        const double spin_axis_length = norm(state.spin_axis);
+        state.spin_axis = spin_axis_length > 1e-12 ? state.spin_axis / spin_axis_length : Vec3{0.0, 1.0, 0.0};
+        state.spin_phase = rng.uniform(0.0, 2.0 * PI);
+        state.spin_rate = rng.uniform(0.7, 2.4);
+        state.roughness = std::clamp(0.28 + rng.uniform(-0.1, 0.16) +
+                                         (1.0 - vaporized_fraction) * 0.18,
+                                     0.08, 0.72);
+        debris_thermal_state[static_cast<size_t>(slot)].system_index =
+            collision_system_index(first, second);
+    }
+
+    const Vec3 remnant_spin = incoming_angular_momentum - fragment_angular_momentum;
+    if (survivor < NUM_BODIES) {
+        const double inertia = 0.4 * remnant_mass * collision_radii[survivor] * collision_radii[survivor];
+        const double spin_size = norm(remnant_spin);
+        rotation_period_years[survivor] = spin_size > 0.0 ? 2.0 * PI * inertia / spin_size : 1e100;
+        if (spin_size > 0.0) rotation_axes[survivor] = remnant_spin / spin_size;
+        rotation_phases[survivor] = survivor_angle - 2.0 * PI * collision_time / rotation_period_years[survivor];
+        set_collision_visual(survivor, relative_position, survivor_angle, assessment.energy_ratio,
+                             assessment.specific_energy,
+                             body_is_star[survivor] > 0.5
+                                 ? CollisionMaterial::Stellar
+                                 : body_is_gas[survivor] > 0.5 ? CollisionMaterial::Gas
+                                                               : CollisionMaterial::Rocky);
+        if (survivor < NUM_STARS) {
+            star_names[survivor] = body_names[survivor];
+            star_masses[survivor] = remnant_mass;
+            star_densities[survivor] = densities[survivor];
+            star_colors[survivor] = body_colors[survivor];
+            star_rotation_period_years[survivor] = rotation_period_years[survivor];
+            star_luminosities[survivor] =
+                stellar_luminosity(star_types[survivor], remnant_mass, collision_radii[survivor]);
+        } else if (survivor < NUM_STARS + NUM_PLANETS) {
+            const int planet = survivor - NUM_STARS;
+            planet_names[planet] = body_names[survivor];
+            planet_masses[planet] = remnant_mass;
+            planet_densities[planet] = densities[survivor];
+            planet_colors[planet] = body_colors[survivor];
+            planet_rotation_period_hours[planet] = rotation_period_years[survivor] * 24.0 * DAYS_PER_YEAR;
+        } else {
+            const int moon = survivor - NUM_STARS - NUM_PLANETS;
+            moon_names[moon] = body_names[survivor];
+            moon_masses[moon] = remnant_mass;
+            moon_densities[moon] = densities[survivor];
+            moon_colors[moon] = body_colors[survivor];
+            moon_rotation_period_hours[moon] = rotation_period_years[survivor] * 24.0 * DAYS_PER_YEAR;
+        }
+        for (int channel = 0; channel < 3; ++channel) {
+            const float color = static_cast<float>(body_colors[survivor][channel]);
+            body_color_array[survivor * 3 + channel] = color;
+            linear_body_colors[survivor][channel] =
+                color <= 0.04045f ? color / 12.92f : std::pow((color + 0.055f) / 1.055f, 2.4f);
+        }
+        body_albedos[survivor] = (linear_body_colors[survivor][0] + linear_body_colors[survivor][1] +
+                                   linear_body_colors[survivor][2]) /
+                                  3.0;
+    } else {
+        const int slot = survivor - NUM_BODIES;
+        const double remnant_density =
+            remnant_mass * SOLAR_MASS_KG / (volumes_km3[survivor] * 1e9) / 1000.0;
+        densities[survivor] = remnant_density;
+        collision_radii[survivor] = sphere_radius_au(remnant_mass, remnant_density);
+        volumes_km3[survivor] = volume_km3_for_radius(collision_radii[survivor]);
+        debris_spin[static_cast<size_t>(slot)] = remnant_spin;
+        debris_thermal_state[static_cast<size_t>(slot)] =
+            {temperature, vaporized_fraction, base_density, specific_internal_energy,
+             std::max(2.0 * collision_radii[survivor], spawn_radius * 0.5)};
+    }
+
+    deactivate_collision_body(absorbed, survivor);
+    for (int moon = 0; moon < NUM_MOONS; ++moon) {
+        if (moon_parent_body_indices[moon] != absorbed) continue;
+        moon_parent_body_indices[moon] = survivor;
+        const int moon_body = NUM_STARS + NUM_PLANETS + moon;
+        if (body_active[moon_body]) moon_orbit_radii[moon] = norm(positions[moon_body] - positions[survivor]);
+    }
+
+    for (int body : {survivor, absorbed})
+        if (body < NUM_BODIES) forget_history(body);
+    streamed_state_changed = true;
+    cached_acceleration.reset();
+    if (atmospheres_initialized) rebuild_atmospheres();
+    const char* outcome =
+        assessment.outcome == CollisionOutcome::Vaporization ? "Vaporizing impact" : "Fragmentation";
+    show_status(fmt("%s: %d gravitating debris fragments, Q/Q* = %.2f.",
+                    outcome, debris_count, assessment.energy_ratio));
     return true;
+}
+
+static void merge_collision_bodies(const CollisionEvent& impact, double collision_time, uint64_t event_serial) {
+    const int first = impact.first;
+    const int second = impact.second;
+    const double first_mass = masses[first];
+    const double second_mass = masses[second];
+    const double first_density_before = densities[first];
+    const double second_density_before = densities[second];
+    const double first_radius_before = collision_radii[first];
+    const double second_radius_before = collision_radii[second];
+    const double merged_mass = first_mass + second_mass;
+    if (!(first_mass > 0.0) || !(second_mass > 0.0) || !(merged_mass > 0.0))
+        throw std::runtime_error("collision merge requires positive body masses");
+
+    const uint64_t event_time = static_cast<uint64_t>(std::llround(std::fabs(collision_time) * 1e9));
+    Rng outcome_rng((static_cast<uint64_t>(first + 1) << 32) ^ static_cast<uint64_t>(second + 1) ^ event_time ^
+                    (event_serial * 0xa0761d6478bd642fULL) ^ 0x243f6a8885a308d3ULL);
+    const CollisionMaterial first_material = collision_material(first);
+    const CollisionMaterial second_material = collision_material(second);
+    const CollisionAssessment assessment =
+        assess_collision(first_mass, second_mass, collision_radii[first], collision_radii[second],
+                         norm(impact.relative_velocity), impact.impact_parameter,
+                         collision_disruption_scale(first_material, second_material) *
+                             outcome_rng.uniform(0.9, 1.1));
+    if (assessment.outcome == CollisionOutcome::HitAndRun) {
+        resolve_hit_and_run(impact, assessment, collision_time);
+        return;
+    }
+    bool debris_capacity_fallback = false;
+    if (assessment.outcome == CollisionOutcome::Fragmentation ||
+        assessment.outcome == CollisionOutcome::Vaporization) {
+        if (fragment_collision_bodies(impact, collision_time, assessment, event_serial)) return;
+        debris_capacity_fallback = true;
+    }
+
+    int survivor = first;
+    if (first < NUM_BODIES && second >= NUM_BODIES)
+        survivor = first;
+    else if (second < NUM_BODIES && first >= NUM_BODIES)
+        survivor = second;
+    else if (first < NUM_STARS && second >= NUM_STARS)
+        survivor = first;
+    else if (second < NUM_STARS && first >= NUM_STARS)
+        survivor = second;
+    else if (second_mass > first_mass)
+        survivor = second;
+    const int absorbed = survivor == first ? second : first;
+    const double gas_mass = first_mass * body_gas_fraction(first) + second_mass * body_gas_fraction(second);
+    const double surface_mass = (first < NUM_BODIES ? first_mass : 0.0) +
+                               (second < NUM_BODIES ? second_mass : 0.0);
+    const double remnant_roughness =
+        surface_mass > 0.0
+            ? ((first < NUM_BODIES ? first_mass * body_roughness[first] : 0.0) +
+               (second < NUM_BODIES ? second_mass * body_roughness[second] : 0.0)) /
+                  surface_mass
+            : 0.0;
+    const double remnant_oblateness =
+        surface_mass > 0.0
+            ? ((first < NUM_BODIES ? first_mass * body_oblateness[first] : 0.0) +
+               (second < NUM_BODIES ? second_mass * body_oblateness[second] : 0.0)) /
+                  surface_mass
+            : 0.0;
+
+    const Vec3 merged_position =
+        (first_mass * positions[first] + second_mass * positions[second]) / merged_mass;
+    const Vec3 merged_velocity =
+        (first_mass * velocities[first] + second_mass * velocities[second]) / merged_mass;
+    const Vec3 relative_position = positions[first] - positions[second];
+    const Vec3 relative_velocity = velocities[first] - velocities[second];
+    const double reduced_mass = first_mass * second_mass / merged_mass;
+    Vec3 merged_spin = body_spin_angular_momentum(first) + body_spin_angular_momentum(second) +
+                       reduced_mass * cross(relative_position, relative_velocity);
+
+    double first_volume = volumes_km3[first];
+    double second_volume = volumes_km3[second];
+    if (!(first_volume > 0.0))
+        first_volume = volume_km3_for_radius(collision_radii[first]);
+    if (!(second_volume > 0.0))
+        second_volume = volume_km3_for_radius(collision_radii[second]);
+    const double merged_volume = first_volume + second_volume;
+    if (!(merged_volume > 0.0) || !std::isfinite(merged_volume))
+        throw std::runtime_error("collision merge produced an invalid volume");
+
+    const bool survivor_is_body = survivor < NUM_BODIES;
+    const double survivor_angle =
+        survivor_is_body
+            ? rotation_phases[survivor] + 2.0 * PI * collision_time / rotation_period_years[survivor]
+            : 0.0;
+    const std::string first_name =
+        first < NUM_BODIES && !body_names[first].empty() ? body_names[first] : "debris fragment";
+    const std::string second_name =
+        second < NUM_BODIES && !body_names[second].empty() ? body_names[second] : "debris fragment";
+    const std::string survivor_name = survivor_is_body ? body_names[survivor] : "debris remnant";
+    Rgb merged_color =
+        survivor_is_body ? body_colors[survivor]
+                         : debris_thermal_state[static_cast<size_t>(survivor - NUM_BODIES)].surface_color;
+
+    body_active[survivor] = 1;
+    body_is_proxy[survivor] = 0;
+    masses[survivor] = merged_mass;
+    volumes_km3[survivor] = merged_volume;
+    positions[survivor] = merged_position;
+    velocities[survivor] = merged_velocity;
+    if (survivor_is_body) {
+        body_names[survivor] = survivor_name + " remnant";
+        body_colors[survivor] = merged_color;
+        if (survivor >= NUM_STARS) {
+            body_is_gas[survivor] = std::clamp(gas_mass / merged_mass, 0.0, 1.0);
+            body_roughness[survivor] = remnant_roughness;
+            body_oblateness[survivor] = remnant_oblateness;
+        }
+        update_body_physics(survivor);
+        const double inertia = 0.4 * merged_mass * collision_radii[survivor] * collision_radii[survivor];
+        const double spin_size = norm(merged_spin);
+        const double new_period = spin_size > 0.0 ? 2.0 * PI * inertia / spin_size : 1e100;
+        rotation_period_years[survivor] = new_period;
+        rotation_phases[survivor] = survivor_angle - 2.0 * PI * collision_time / new_period;
+        if (spin_size > 0.0) rotation_axes[survivor] = merged_spin / spin_size;
+        set_collision_visual(survivor, relative_position, survivor_angle, assessment.energy_ratio,
+                             assessment.specific_energy,
+                             body_is_star[survivor] > 0.5
+                                 ? CollisionMaterial::Stellar
+                                 : body_is_gas[survivor] > 0.5 ? CollisionMaterial::Gas
+                                                               : CollisionMaterial::Rocky);
+    } else {
+        const int slot = survivor - NUM_BODIES;
+        const double density = merged_mass * SOLAR_MASS_KG / (merged_volume * 1e9) / 1000.0;
+        densities[survivor] = density;
+        collision_radii[survivor] = sphere_radius_au(merged_mass, density);
+        volumes_km3[survivor] = volume_km3_for_radius(collision_radii[survivor]);
+        debris_spin[static_cast<size_t>(slot)] = merged_spin;
+        auto& thermal = debris_thermal_state[static_cast<size_t>(slot)];
+        const Rgb incoming_color =
+            survivor == first
+                ? (second < NUM_BODIES ? body_colors[second]
+                                       : debris_thermal_state[static_cast<size_t>(second - NUM_BODIES)].surface_color)
+                : (first < NUM_BODIES ? body_colors[first]
+                                      : debris_thermal_state[static_cast<size_t>(first - NUM_BODIES)].surface_color);
+        const double color_blend =
+            std::clamp(0.06 + 0.05 * std::sqrt(assessment.energy_ratio), 0.06, 0.22) *
+            (masses[absorbed] / merged_mass);
+        for (int channel = 0; channel < 3; ++channel)
+            thermal.surface_color[channel] =
+                std::clamp(merged_color[channel] * (1.0 - color_blend) +
+                               incoming_color[channel] * color_blend,
+                           0.0, 1.0);
+        const double first_temp = first < NUM_BODIES ? 300.0 : debris_thermal_state[first - NUM_BODIES].temperature_kelvin;
+        const double second_temp =
+            second < NUM_BODIES ? 300.0 : debris_thermal_state[second - NUM_BODIES].temperature_kelvin;
+        const double first_vapor = first < NUM_BODIES ? 0.0 : debris_thermal_state[first - NUM_BODIES].vapor_fraction;
+        const double second_vapor =
+            second < NUM_BODIES ? 0.0 : debris_thermal_state[second - NUM_BODIES].vapor_fraction;
+        const double first_condensed_density =
+            first < NUM_BODIES ? first_density_before
+                               : debris_thermal_state[first - NUM_BODIES].condensed_density;
+        const double second_condensed_density =
+            second < NUM_BODIES ? second_density_before
+                                : debris_thermal_state[second - NUM_BODIES].condensed_density;
+        const double first_internal_energy =
+            first < NUM_BODIES ? specific_internal_energy_for_temperature(300.0)
+                               : debris_thermal_state[first - NUM_BODIES].specific_internal_energy;
+        const double second_internal_energy =
+            second < NUM_BODIES ? specific_internal_energy_for_temperature(300.0)
+                                : debris_thermal_state[second - NUM_BODIES].specific_internal_energy;
+        const double first_smoothing_length =
+            first < NUM_BODIES ? 2.0 * first_radius_before
+                               : debris_thermal_state[first - NUM_BODIES].smoothing_length_au;
+        const double second_smoothing_length =
+            second < NUM_BODIES ? 2.0 * second_radius_before
+                                : debris_thermal_state[second - NUM_BODIES].smoothing_length_au;
+        thermal.temperature_kelvin = (first_mass * first_temp + second_mass * second_temp) / merged_mass;
+        thermal.vapor_fraction = (first_mass * first_vapor + second_mass * second_vapor) / merged_mass;
+        thermal.condensed_density =
+            (first_mass * first_condensed_density + second_mass * second_condensed_density) / merged_mass;
+        thermal.specific_internal_energy =
+            (first_mass * first_internal_energy + second_mass * second_internal_energy) / merged_mass +
+            assessment.specific_energy;
+        thermal.system_index = collision_system_index(first, second);
+        thermal.temperature_kelvin =
+            std::max(300.0, temperature_for_specific_internal_energy(thermal.specific_internal_energy));
+        thermal.smoothing_length_au =
+            std::max(2.0 * collision_radii[survivor],
+                     (first_mass * first_smoothing_length + second_mass * second_smoothing_length) / merged_mass);
+    }
+
+    deactivate_collision_body(absorbed, survivor);
+
+    for (int moon = 0; moon < NUM_MOONS; ++moon) {
+        if (absorbed >= NUM_BODIES) break;
+        if (moon_parent_body_indices[moon] != absorbed) continue;
+        moon_parent_body_indices[moon] = survivor;
+        const int moon_body = NUM_STARS + NUM_PLANETS + moon;
+        if (body_active[moon_body])
+            moon_orbit_radii[moon] = norm(positions[moon_body] - positions[survivor]);
+    }
+
+    if (survivor_is_body) {
+        for (int channel = 0; channel < 3; ++channel) {
+            const float c = static_cast<float>(merged_color[channel]);
+            body_color_array[survivor * 3 + channel] = c;
+            linear_body_colors[survivor][channel] =
+                c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        }
+        body_albedos[survivor] = (linear_body_colors[survivor][0] + linear_body_colors[survivor][1] +
+                                   linear_body_colors[survivor][2]) /
+                                  3.0;
+
+        const double new_density = densities[survivor];
+        if (survivor < NUM_STARS) {
+            star_masses[survivor] = merged_mass;
+            star_colors[survivor] = merged_color;
+            star_names[survivor] = body_names[survivor];
+            star_densities[survivor] = new_density;
+            star_rotation_period_years[survivor] = rotation_period_years[survivor];
+            star_luminosities[survivor] =
+                stellar_luminosity(star_types[survivor], merged_mass, collision_radii[survivor]);
+        } else if (survivor < NUM_STARS + NUM_PLANETS) {
+            const int planet = survivor - NUM_STARS;
+            planet_names[planet] = body_names[survivor];
+            planet_masses[planet] = merged_mass;
+            planet_densities[planet] = new_density;
+            planet_colors[planet] = merged_color;
+            planet_rotation_period_hours[planet] = rotation_period_years[survivor] * 24.0 * DAYS_PER_YEAR;
+        } else {
+            const int moon = survivor - NUM_STARS - NUM_PLANETS;
+            moon_names[moon] = body_names[survivor];
+            moon_masses[moon] = merged_mass;
+            moon_densities[moon] = new_density;
+            moon_colors[moon] = merged_color;
+            moon_rotation_period_hours[moon] = rotation_period_years[survivor] * 24.0 * DAYS_PER_YEAR;
+        }
+        forget_history(survivor);
+    }
+    if (absorbed < NUM_BODIES) forget_history(absorbed);
+    streamed_state_changed = true;
+
+    cached_acceleration.reset();
+    if (atmospheres_initialized) rebuild_atmospheres();
+
+    if (debris_capacity_fallback)
+        show_status("Debris pool full; merged " + first_name + " and " + second_name + " instead.");
+    else
+        show_status("Merged " + first_name + " and " + second_name + " at " +
+                    fmt("%.2f deg, b/R = %.2f, v = %.3g AU/yr.",
+                        impact.impact_angle * 180.0 / PI, impact.impact_parameter,
+                        norm(impact.relative_velocity)));
+}
+
+// Advance one DT, resolving each swept collision at its estimated contact time.
+static bool physics_step() {
+    if (pending_collision) return false;
+    update_active_relativistic_system();
+    static const AccelFn accel = [](const Vec3s& p, const Vec3s& v) { return acceleration_now(p, v); };
+    double remaining = DT;
+    double elapsed = 0.0;
+
+    while (remaining > 0.0) {
+        Vec3s previous_positions = positions;
+        Vec3s previous_velocities = velocities;
+        const SphResult sph_start = evaluate_debris_sph(positions, velocities);
+        const double cfl_dt = debris_sph_cfl_timestep(positions, velocities);
+        const double step_dt = std::min(remaining, std::max(cfl_dt, 1e-12));
+        Vec3s a0 = cached_acceleration ? *cached_acceleration : acceleration_now(positions, velocities);
+        std::optional<Vec3s> a_end =
+            find_integrator(integrator_name)(positions, velocities, step_dt, a0, accel);
+
+        auto collision = detect_collision_event(positions, previous_positions, velocities, previous_velocities,
+                                                collision_radii, &body_active, &body_is_proxy);
+        if (!collision) {
+            const SphResult sph_end = evaluate_debris_sph(positions, velocities);
+            advance_debris_internal_energy(step_dt, sph_start.specific_energy_rate,
+                                           sph_end.specific_energy_rate);
+            elapsed += step_dt;
+            remaining -= step_dt;
+            bool debris_active = false;
+            for (int slot = 0; slot < MAX_DEBRIS_BODIES; ++slot)
+                debris_active = debris_active || body_active[debris_body_index(slot)];
+            if (debris_active) cached_acceleration.reset();
+            else cached_acceleration = std::move(a_end);
+            if (remaining > 0.0) continue;
+            update_debris_thermal_state(DT);
+            age_collision_visuals(DT);
+            if (debris_active) cached_acceleration.reset();
+            return true;
+        }
+
+        const double collision_dt = step_dt * collision->time_fraction;
+        positions = std::move(previous_positions);
+        velocities = std::move(previous_velocities);
+        if (collision_dt > 0.0) {
+            find_integrator(integrator_name)(positions, velocities, collision_dt, a0, accel);
+            const SphResult sph_end = evaluate_debris_sph(positions, velocities);
+            advance_debris_internal_energy(collision_dt, sph_start.specific_energy_rate,
+                                           sph_end.specific_energy_rate);
+        }
+        place_collision_pair_at_contact(*collision);
+        const double collision_time = simulation_years + elapsed + collision_dt;
+        const double energy_before_collision = tracked_energy();
+        const double elapsed_in_step = elapsed + collision_dt;
+        age_collision_visuals(elapsed_in_step);
+        const uint64_t event_serial = ++collision_event_serial;
+        pending_collision = PendingCollision{*collision, collision_time, elapsed_in_step,
+                                             energy_before_collision, 0.0, event_serial};
+        collision_event_display =
+            CollisionEventDisplay{collision->first, collision->second, collision_time};
+        set_pending_collision_visuals(*collision, collision_time, 0.0);
+        cached_acceleration.reset();
+        const auto body_label = [](int body) {
+            return body >= 0 && body < static_cast<int>(body_names.size()) && !body_names[body].empty()
+                       ? body_names[body]
+                       : std::string("debris");
+        };
+        show_status(fmt("Impact: %s and %s are deforming at contact; ejecta will release as the impact evolves.",
+                        body_label(collision->first).c_str(), body_label(collision->second).c_str()));
+        return false;
+    }
+    update_debris_thermal_state(DT);
+    age_collision_visuals(DT);
+    cached_acceleration.reset();
+    return true;
+}
+
+static void resolve_pending_collision() {
+    if (!pending_collision) return;
+    const PendingCollision impact = *pending_collision;
+    merge_collision_bodies(impact.event, impact.simulation_time, impact.serial);
+    account_collision_energy(impact.energy_before, impact.event);
+    update_debris_thermal_state(impact.elapsed_in_step);
+    pending_collision.reset();
+    simulation_step_accumulator = 0.0;
+    update_active_relativistic_system();
+    cached_acceleration.reset();
+    diagnostics_rebaseline = true;
+    record_history();
+    show_status("Impact resolved; ejecta are evolving.");
+}
+
+static void advance_pending_collision_event(double delta_time) {
+    if (!pending_collision) return;
+    pending_collision->wall_elapsed += std::clamp(delta_time, 0.0, 0.1);
+    set_pending_collision_visuals(pending_collision->event, pending_collision->simulation_time,
+                                  pending_collision->wall_elapsed);
+    if (pending_collision->wall_elapsed >= 1.25) resolve_pending_collision();
 }
 
 // ============================================================
@@ -1173,7 +2867,6 @@ static double baseline_energy = 0.0;
 static Vec3 baseline_angular_momentum;
 static double last_diagnostics_update = 0.0;
 static std::vector<double> energy_error_times, energy_error_values;
-static double simulation_years = 0.0;
 struct Diagnostics {
     double energy = 0.0, energy_error = 0.0, momentum = 0.0, angular_error = 0.0;
 };
@@ -1191,6 +2884,26 @@ static void update_diagnostics(bool force = false) {
     last_diagnostics_update = now;
 
     Conserved c = conserved_quantities(positions, velocities, masses,collision_radii);
+    for (int body = 0; body < NUM_BODIES; ++body) {
+        if (!body_active[body] || body_is_proxy[body]) continue;
+        const Vec3 spin = body_spin_angular_momentum(body);
+        c.angular_momentum += spin;
+        const double moment_of_inertia = 0.4 * masses[body] * collision_radii[body] * collision_radii[body];
+        if (moment_of_inertia > 0.0)
+            c.energy += dot(spin, spin) / (2.0 * moment_of_inertia);
+        c.energy += masses[body] * body_specific_internal_energy[body];
+    }
+    for (int slot = 0; slot < MAX_DEBRIS_BODIES; ++slot) {
+        const int body = debris_body_index(slot);
+        if (!body_active[body]) continue;
+        const Vec3 spin = debris_spin[static_cast<size_t>(slot)];
+        const double inertia = 0.4 * masses[body] * collision_radii[body] * collision_radii[body];
+        c.angular_momentum += spin;
+        if (inertia > 0.0) c.energy += dot(spin, spin) / (2.0 * inertia);
+        c.energy += masses[body] *
+                    debris_thermal_state[static_cast<size_t>(slot)].specific_internal_energy;
+    }
+    c.energy += radiated_energy - thermal_floor_energy_added;
     if (diagnostics_rebaseline || !have_baseline) {
         baseline_energy = c.energy;
         baseline_angular_momentum = c.angular_momentum;
@@ -1245,11 +2958,51 @@ static Stars lagrange_builder() { return lagrange_triangle_stars(); }
 static Stars hierarchical_builder() { return hierarchical_triple_stars(); }
 static Stars pythagorean_builder() { return pythagorean_stars(); }
 static const std::vector<ScenarioBuilder> SCENARIO_BUILDERS = {
-    {"Figure-8 (periodic)", figure_eight_builder, 4.0, 12.0},
-    {"Lagrange triangle (unstable)", lagrange_builder, 4.0, 12.0},
-    {"Hierarchical triple (stable)", hierarchical_builder, 12.0, 22.0},
-    {"Pythagorean (stress test)", pythagorean_builder, 4.0, 12.0},
+    {"Figure-8 (periodic)", figure_eight_builder, 10.0, 30.0},
+    {"Lagrange triangle (unstable)", lagrange_builder, 10.0, 30.0},
+    {"Hierarchical triple (stable)", hierarchical_builder, 12.0, 32.0},
+    {"Pythagorean (stress test)", pythagorean_builder, 10.0, 30.0},
 };
+
+struct CollisionPreset {
+    std::string name;
+    int first_body;
+    int second_body;
+    double contact_speed_in_escape_speeds;
+};
+static std::vector<CollisionPreset> COLLISION_PRESETS;
+
+static void initialize_collision_presets() {
+    const auto planet_body = [](size_t trinary_planet_index) {
+        return NUM_STARS + TRINARY_PLANETS.at(trinary_planet_index);
+    };
+    const auto first_moon_body = [](int planet) {
+        if (planet_moon_indices.at(planet).empty())
+            throw std::logic_error("A collision preset requires a moon for its trinary planet.");
+        return NUM_STARS + NUM_PLANETS + planet_moon_indices[planet].front();
+    };
+
+    const int rocky_one = planet_body(0);
+    const int rocky_two = planet_body(1);
+    const int gas_one = planet_body(6);
+    const int rocky_moon = first_moon_body(TRINARY_PLANETS.at(0));
+    const int gas_moon = first_moon_body(TRINARY_PLANETS.at(6));
+    COLLISION_PRESETS = {
+        {"Rock on rock (pre-impact)", rocky_one, rocky_two, 1.2},
+        {"Rock on moon (pre-impact)", rocky_one, rocky_moon, 1.2},
+        {"Gas on rock (pre-impact)", gas_one, rocky_one, 1.2},
+        {"Gas on moon (pre-impact)", gas_one, gas_moon, 1.2},
+        {"Star on star (pre-impact)", TRINARY_STARS.at(0), TRINARY_STARS.at(1), 1.2},
+        {"Star on gas (pre-impact)", TRINARY_STARS.at(0), gas_one, 1.2},
+        {"Star on rock (pre-impact)", TRINARY_STARS.at(0), rocky_one, 1.2},
+    };
+}
+
+static const CollisionPreset* collision_preset_for(const std::string& name) {
+    const auto found = std::find_if(COLLISION_PRESETS.begin(), COLLISION_PRESETS.end(),
+                                    [&](const CollisionPreset& preset) { return preset.name == name; });
+    return found == COLLISION_PRESETS.end() ? nullptr : &*found;
+}
 
 static const std::map<std::string, std::string> SCENARIO_NOTES = {
     {"Original (chaotic)", "Arbitrary start: chaotic, planets scatter quickly."},
@@ -1257,17 +3010,48 @@ static const std::map<std::string, std::string> SCENARIO_NOTES = {
     {"Lagrange triangle (unstable)", "Rigid rotating triangle; tiny perturbations break it up."},
     {"Hierarchical triple (stable)", "Binary (P = 0.19 yr) + outer star (P = 6.45 yr)."},
     {"Pythagorean (stress test)", "Close encounters; fixed dt fails by ~3 yr. Watch |ΔE/E₀|."},
+    {"Rock on rock (pre-impact)", "Two rocky planets approach head-on; camera follows the encounter through impact."},
+    {"Rock on moon (pre-impact)", "A rocky planet approaches its moon; camera follows the encounter through impact."},
+    {"Gas on rock (pre-impact)", "A gas giant approaches a rocky planet; camera follows the encounter through impact."},
+    {"Gas on moon (pre-impact)", "A gas giant approaches a rocky moon; camera follows the encounter through impact."},
+    {"Star on star (pre-impact)", "Two stars approach head-on; camera follows the encounter and remnant."},
+    {"Star on gas (pre-impact)", "A star approaches a gas giant; camera follows the encounter through impact."},
+    {"Star on rock (pre-impact)", "A star approaches a rocky planet; camera follows the encounter through impact."},
 };
 
 struct Scenario {
     Vec3s pos, vel;
     Doubles mass, planet_radii;
+    int collision_first = -1;
+    int collision_second = -1;
 };
 
 // Full-system (positions, velocities, masses, trinary planet radii) for a scenario.
 static Scenario build_scenario(const std::string& name) {
     Scenario s{initial_positions, initial_velocities, initial_masses, {}};
     for (int p : TRINARY_PLANETS) s.planet_radii.push_back(planet_orbit_radii[p]);
+    if (const CollisionPreset* preset = collision_preset_for(name)) {
+        const int first = preset->first_body;
+        const int second = preset->second_body;
+        const double first_mass = s.mass.at(first);
+        const double second_mass = s.mass.at(second);
+        const Vec3 center = (s.pos.at(first) * first_mass + s.pos.at(second) * second_mass) /
+                            (first_mass + second_mass);
+        const Vec3 center_velocity = (s.vel.at(first) * first_mass + s.vel.at(second) * second_mass) /
+                                     (first_mass + second_mass);
+        const PreimpactCollisionApproach approach = preimpact_collision_approach(
+            center, center_velocity, first_mass, second_mass, collision_radii.at(first),
+            collision_radii.at(second), {0.0, 0.0, 1.0}, 2.2,
+            preset->contact_speed_in_escape_speeds);
+        s.pos[first] = approach.first_position;
+        s.pos[second] = approach.second_position;
+        s.vel[first] = approach.first_velocity;
+        s.vel[second] = approach.second_velocity;
+        s.collision_first = first;
+        s.collision_second = second;
+        return s;
+    }
+
     const ScenarioBuilder* found = nullptr;
     for (const auto& b : SCENARIO_BUILDERS)
         if (b.name == name) found = &b;
@@ -1286,14 +3070,31 @@ static Scenario build_scenario(const std::string& name) {
 
     Vec3 old_com_pos = weighted_average(s.pos, s.mass, TRINARY_BODIES);
     Vec3 old_com_vel = weighted_average(s.vel, s.mass, TRINARY_BODIES);
+    Vec3s moon_position_offsets(NUM_MOONS), moon_velocity_offsets(NUM_MOONS);
+    for (int planet : TRINARY_PLANETS) {
+        int planet_body = NUM_STARS + planet;
+        for (int moon : planet_moon_indices[planet]) {
+            int moon_body = NUM_STARS + NUM_PLANETS + moon;
+            moon_position_offsets[moon] = s.pos[moon_body] - s.pos[planet_body];
+            moon_velocity_offsets[moon] = s.vel[moon_body] - s.vel[planet_body];
+        }
+    }
 
     for (size_t k = 0; k < TRINARY_STARS.size(); ++k) s.mass[TRINARY_STARS[k]] = stars.masses[k];
-    Vec3s new_pos = stars.pos, new_vel = stars.vel;
-    new_pos.insert(new_pos.end(), planet_pos.begin(), planet_pos.end());
-    new_vel.insert(new_vel.end(), planet_vel.begin(), planet_vel.end());
-    for (size_t k = 0; k < TRINARY_BODIES.size(); ++k) {
-        s.pos[TRINARY_BODIES[k]] = new_pos[k];
-        s.vel[TRINARY_BODIES[k]] = new_vel[k];
+    for (size_t k = 0; k < TRINARY_STARS.size(); ++k) {
+        s.pos[TRINARY_STARS[k]] = stars.pos[k];
+        s.vel[TRINARY_STARS[k]] = stars.vel[k];
+    }
+    for (size_t k = 0; k < TRINARY_PLANETS.size(); ++k) {
+        int planet = TRINARY_PLANETS[k];
+        int planet_body = NUM_STARS + planet;
+        s.pos[planet_body] = planet_pos[k];
+        s.vel[planet_body] = planet_vel[k];
+        for (int moon : planet_moon_indices[planet]) {
+            int moon_body = NUM_STARS + NUM_PLANETS + moon;
+            s.pos[moon_body] = planet_pos[k] + moon_position_offsets[moon];
+            s.vel[moon_body] = planet_vel[k] + moon_velocity_offsets[moon];
+        }
     }
 
     // Keep the trinary where it was in the galaxy, then zero total momentum again.
@@ -1316,11 +3117,17 @@ static std::map<std::string, Scenario> scenarios;
 static std::string scenario_name;
 
 static void reset_simulation();
+static void focus_on_collision(int first_body, int second_body);
+static void clear_collision_focus();
 
 // Load a scenario as the new initial state and restart from it.
 static void apply_scenario(const std::string& name) {
     scenario_name = name;
     const Scenario& s = scenarios.at(name);
+    if (s.collision_first >= 0) {
+        DT = std::min(DT, 1e-7);
+        time_scale = std::min(time_scale, 0.5);
+    }
     initial_positions = s.pos;
     initial_velocities = s.vel;
     initial_masses = s.mass;
@@ -1328,6 +3135,10 @@ static void apply_scenario(const std::string& name) {
         initial_volumes_km3[star] = volume_km3_for_radius(stellar_radius_au(star_types[star], initial_masses[star]));
     for (size_t k = 0; k < TRINARY_PLANETS.size(); ++k) planet_orbit_radii[TRINARY_PLANETS[k]] = s.planet_radii[k];
     reset_simulation();
+    if (s.collision_first >= 0)
+        focus_on_collision(s.collision_first, s.collision_second);
+    else
+        clear_collision_focus();
 }
 
 
@@ -1347,6 +3158,11 @@ static int history_length = 0;
 static Vec3& history_at(int row, int body) { return history_positions[static_cast<size_t>(row) * NUM_BODIES + body]; }
 
 static void record_history() {
+    if (history_length > 0 && simulation_years == history_times[history_length - 1]) {
+        for (int b = 0; b < NUM_BODIES; ++b)
+            history_at(history_length - 1, b) = positions[b];
+        return;
+    }
     if (history_length == HISTORY_CAPACITY) {
         int keep = HISTORY_CAPACITY - HISTORY_TRIM_BATCH;
         std::copy(history_times.begin() + HISTORY_TRIM_BATCH, history_times.end(), history_times.begin());
@@ -1379,7 +3195,8 @@ static Doubles light_delayed_times() {
 
 // Positions as seen from OBSERVER (retarded by light travel time), from the history.
 static Vec3s apparent_positions() {
-    if (history_length < 2) return positions;
+    if (history_length < 2)
+        return Vec3s(positions.begin(), positions.begin() + NUM_BODIES);
 
     auto first = history_times.begin(), last = history_times.begin() + history_length;
     Doubles target = light_delayed_times();
@@ -1409,7 +3226,6 @@ struct ValueLimit {
 static const std::map<std::string, ValueLimit> BODY_VALUE_LIMITS = {
     {"mass", {MIN_MASS_SOLAR, "Mass", "solar masses"}},
     {"volume", {MIN_VOLUME_KM3, "Volume", "km³"}},
-    {"size", {MIN_VISUAL_SCALE, "Visual radius multiplier", ""}},
     {"rotation_period", {MIN_ROTATION_PERIOD_DAYS, "Rotation period", "days"}},
 };
 
@@ -1417,12 +3233,15 @@ static const std::map<std::string, ValueLimit> BODY_VALUE_LIMITS = {
 static double body_value(const std::string& property_name, int body_index) {
     if (property_name == "mass") return masses[body_index];
     if (property_name == "volume") return volumes_km3[body_index];
-    if (property_name == "size") return body_visual_scales[body_index];
     return rotation_period_years[body_index] * DAYS_PER_YEAR;
 }
 
 // Apply one edited value from the panel; component is the axis for vectors.
 static void set_body_value(const std::string& property_name, int body_index, int component, double value) {
+    if (pending_collision) {
+        show_status("Resolve the collision event before editing body properties.");
+        return;
+    }
     auto limit = BODY_VALUE_LIMITS.find(property_name);
     if (limit != BODY_VALUE_LIMITS.end()) {
         if (!(std::isfinite(value) && value >= limit->second.minimum)) {
@@ -1455,8 +3274,6 @@ static void set_body_value(const std::string& property_name, int body_index, int
         update_body_physics(body_index);
         if (property_name == "mass") reset_history();
         invalidate_physics_cache();
-    } else if (property_name == "size") {
-        body_visual_scales[body_index] = value;
     } else if (property_name == "rotation_period") {
         // Keep the current spin angle continuous across the period change.
         double old_period_years = rotation_period_years[body_index];
@@ -1473,30 +3290,71 @@ static void set_body_value(const std::string& property_name, int body_index, int
 static double last_trail_update = 0.0;
 
 static void reset_simulation() {
-    if (active_generated_system > 0) stream_system_planets(active_generated_system, false);
-    active_generated_system = -1;
-    for (size_t s = 1; s < system_generated.size(); ++s) system_generated[s] = 0;
+    simulation_step_accumulator = 0.0;
+    pending_collision.reset();
+    collision_event_display.reset();
+    active_generated_system = 0;
+    system_generated = initial_system_generated;
+    for (size_t system = 0; system < system_recipes.size(); ++system)
+        system_recipes[system].proxy_mass = initial_system_proxy_masses[system];
+    radiated_energy = 0.0;
+    thermal_floor_energy_added = 0.0;
+    collision_energy_residual = 0.0;
     body_active = initial_body_active;
     body_is_proxy = initial_body_is_proxy;
+    body_merged_into.assign(NUM_BODIES, -1);
+    debris_spin.assign(MAX_DEBRIS_BODIES, Vec3{});
+    debris_thermal_state.assign(MAX_DEBRIS_BODIES, DebrisThermalState{});
+    body_specific_internal_energy.assign(NUM_BODIES, 0.0);
+    collision_visual_state.assign(NUM_BODIES, CollisionVisualState{});
+    for (int moon = 0; moon < NUM_MOONS; ++moon)
+        moon_parent_body_indices[moon] = NUM_STARS + moon_parent_planet_indices[moon];
+    for (int moon = 0; moon < NUM_MOONS; ++moon) {
+        int parent = moon_parent_planet_indices[moon];
+        const auto& siblings = planet_moon_indices[parent];
+        auto sibling = std::find(siblings.begin(), siblings.end(), moon);
+        int ordinal = static_cast<int>(sibling - siblings.begin());
+        moon_names[moon] = cyberpunk_moon_name(planet_names[parent], ordinal);
+    }
     positions = initial_positions;
     velocities = initial_velocities;
     masses = initial_masses;
     volumes_km3 = initial_volumes_km3;
-    body_visual_scales = initial_body_visual_scales;
     rotation_period_years = initial_rotation_period_years;
     rotation_phases = initial_rotation_phases;
-    for (size_t s = 1; s < system_proxy_planet_indices.size(); ++s) {
-        int proxy = NUM_STARS + system_proxy_planet_indices[s];
-        masses[proxy] = system_recipes[s].proxy_mass;
-        for (int planet : system_planet_indices[s]) clear_streamed_planet(planet);
-        body_active[proxy] = 1;
-        body_is_proxy[proxy] = 1;
-        positions[proxy] = initial_positions[proxy];
-        velocities[proxy] = initial_velocities[proxy];
-        body_names[proxy] = system_names[s] + " planetary mass proxy";
-    }
+    rotation_axes = initial_rotation_axes;
+    body_is_gas = initial_body_is_gas;
+    planet_types = initial_planet_types;
+    body_names = initial_body_names;
+    body_colors = initial_body_colors;
+    body_color_array = initial_body_color_array;
+    linear_body_colors = initial_linear_body_colors;
+    body_albedos = initial_body_albedos;
+    star_names = initial_star_names;
+    star_masses = initial_star_masses;
+    star_densities = initial_star_densities;
+    star_luminosities = initial_star_luminosities;
+    star_colors = initial_star_colors;
+    star_rotation_period_years = initial_star_rotation_period_years;
+    planet_names = initial_planet_names;
+    planet_masses = initial_planet_masses;
+    planet_densities = initial_planet_densities;
+    planet_colors = initial_planet_colors;
+    planet_rotation_period_hours = initial_planet_rotation_period_hours;
+    moon_names = initial_moon_names;
+    moon_masses = initial_moon_masses;
+    moon_densities = initial_moon_densities;
+    moon_colors = initial_moon_colors;
+    moon_rotation_period_hours = initial_moon_rotation_period_hours;
+    moon_orbit_radii = initial_moon_orbit_radii;
     if (atmospheres_initialized) rebuild_atmospheres();
     update_body_physics();
+    for (int body = 0; body < NUM_BODIES; ++body) {
+        if (!body_active[body] || !body_is_proxy[body]) continue;
+        densities[body] = 1.0;
+        collision_radii[body] = sphere_radius_au(masses[body], densities[body]);
+        volumes_km3[body] = volume_km3_for_radius(collision_radii[body]);
+    }
 
     simulation_years = 0.0;
     reset_history();
@@ -1759,14 +3617,13 @@ static void bind_attribs(GLuint vao, GLuint program, GLuint buffer, const std::v
 static GLFWwindow* window = nullptr;
 static const char* WINDOW_TITLE = "N-body Star Systems";
 
-static GLuint point_program, body_program, line_program, nebula_program, label_program;
+static GLuint point_program, body_program, line_program, nebula_program, label_program, debris_program;
 static GLuint nebula_vao, label_vao;
+static GLuint debris_vao, debris_buffer, debris_mesh_buffer, debris_index_buffer;
+static GLsizei debris_index_count = 0;
 static std::array<GLuint, STAR_TYPE_COUNT> star_programs{}, star_vaos{};
 static std::array<GLint, MAX_STAR_LIGHTS> star_type_ids{}, star_render_enabled{};
-static std::vector<float> body_color_array;  // NUM_BODIES x 3
 static std::vector<float> star_light_data, star_light_color_data, star_radius_data;
-static std::vector<std::array<float, 3>> linear_body_colors;
-static Doubles body_albedos;  // mean linear reflectance of each planet's palette colour; stars 0
 static const int LIGHT_TABLE_UNIT = 1;
 static const int EXPOSURE_TEXTURE_UNIT = 3;
 static GLuint light_table_texture;
@@ -1774,10 +3631,24 @@ static GLuint light_table_texture;
 static void refresh_planet_appearance(int planet_index) {
     const int body = NUM_STARS + planet_index;
     body_colors[body] = planet_colors[planet_index];
-    body_reference_pixel_sizes[body] = planet_sizes[planet_index];
     std::array<float, 3> linear{};
     for (int k = 0; k < 3; ++k) {
         float c = static_cast<float>(planet_colors[planet_index][k]);
+        if (body_color_array.size() >= static_cast<size_t>((body + 1) * 3))
+            body_color_array[body * 3 + k] = c;
+        linear[k] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    }
+    if (linear_body_colors.size() > static_cast<size_t>(body)) linear_body_colors[body] = linear;
+    if (body_albedos.size() > static_cast<size_t>(body))
+        body_albedos[body] = (linear[0] + linear[1] + linear[2]) / 3.0;
+}
+
+static void refresh_moon_appearance(int moon_index) {
+    const int body = NUM_STARS + NUM_PLANETS + moon_index;
+    body_colors[body] = moon_colors[moon_index];
+    std::array<float, 3> linear{};
+    for (int k = 0; k < 3; ++k) {
+        float c = static_cast<float>(moon_colors[moon_index][k]);
         if (body_color_array.size() >= static_cast<size_t>((body + 1) * 3))
             body_color_array[body * 3 + k] = c;
         linear[k] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
@@ -2041,7 +3912,7 @@ static bool chunk_is_visible(const ChunkKey& chunk_key, Vec3 forward, Vec3 right
 // ============================================================
 
 static void create_sphere_mesh(std::vector<float>& vertices, std::vector<uint32_t>& indices,
-                               int latitude_segments = 128, int longitude_segments = 256) {
+                               int latitude_segments = 192, int longitude_segments = 384) {
     for (int i = 0; i <= latitude_segments; ++i) {
         double lat = PI * i / latitude_segments;
         for (int j = 0; j <= longitude_segments; ++j) {
@@ -2061,9 +3932,11 @@ static void create_sphere_mesh(std::vector<float>& vertices, std::vector<uint32_
         }
 }
 
-static const int BODY_INSTANCE_FLOATS = 16;
+static const int BODY_INSTANCE_FLOATS = 21;
 static std::vector<uint32_t> sphere_indices;
-static GLuint sphere_buffer, sphere_index_buffer, body_buffer, body_vao;
+static std::vector<uint32_t> moon_sphere_indices;
+static GLuint sphere_buffer, sphere_index_buffer, moon_sphere_buffer, moon_sphere_index_buffer;
+static GLuint body_buffer, planet_vao, moon_vao;
 
 // ============================================================
 // LIGHTING AND POST-PROCESSING
@@ -2305,7 +4178,7 @@ static bool has_atmosphere(double seed, double is_gas) {
 static void init_atmospheres() {
     atmosphere_count = 0;
     std::vector<float> data;  // per shell: body, is_gas, haze rgb
-    for (int i = NUM_STARS; i < NUM_BODIES; ++i) {
+    for (int i = NUM_STARS; i < NUM_STARS + NUM_PLANETS; ++i) {
         if (!body_active[i] || body_is_proxy[i]) continue;
         if (!has_atmosphere(body_seeds[i], body_is_gas[i])) continue;
         bool gas = body_is_gas[i] > 0.5;
@@ -2319,7 +4192,7 @@ static void init_atmospheres() {
     set_int(atmosphere_program, "light_table", LIGHT_TABLE_UNIT);
     std::vector<float> shell_vertices;
     std::vector<uint32_t> shell_indices;
-    create_sphere_mesh(shell_vertices, shell_indices, 48, 96);
+    create_sphere_mesh(shell_vertices, shell_indices);
     shell_index_count = static_cast<GLsizei>(shell_indices.size());
     glGenBuffers(1, &shell_buffer);
     glBindBuffer(GL_ARRAY_BUFFER, shell_buffer);
@@ -2348,6 +4221,7 @@ static void draw_atmospheres(const Mat4& projection, const Mat4& view) {
     set_vec4_array(atmosphere_program, "star_light_colors", star_light_color_data.data(), MAX_STAR_LIGHTS);
     set_float_array(atmosphere_program, "star_radii", star_radius_data.data(), MAX_STAR_LIGHTS);
     set_int(atmosphere_program, "use_shadows", show_shadows ? 1 : 0);
+    set_int(atmosphere_program, "use_bounce", show_planetshine ? 1 : 0);
 
     glEnable(GL_CULL_FACE);
     glDepthMask(GL_FALSE);
@@ -2383,11 +4257,7 @@ static int MAX_TRAIL_VERTICES = 0;
 
 // Stars come first, so hiding planets means drawing only the first NUM_STARS bodies.
 static int visible_body_count() { return show_planets ? NUM_BODIES : NUM_STARS; }
-static bool star_should_render(int star_index) {
-    return body_active[star_index] &&
-           (body_system.empty() || body_system[star_index] == 0 ||
-            body_system[star_index] == active_generated_system);
-}
+static bool star_should_render(int star_index) { return body_active[star_index]; }
 
 // Catmull-Rom resampling of a polyline.
 static Vec3s smooth_trail_points(const Vec3s& points, int samples_per_segment = 2) {
@@ -2441,8 +4311,17 @@ static Vec3s trim_trail_at_body(const Vec3s& points, Vec3 center, double body_ra
 // Rebuild trail vertex buffers from the light-delayed part of the history.
 // Phase 1 builds each body's vertices (pure CPU work on read-only data), so it
 // runs in parallel. Phase 2 uploads them; OpenGL calls must stay on this thread.
+static int resolve_collision_follow_body(int body);
+
 static void update_trails(const Vec3s& displayed_positions, const Doubles& displayed_radii) {
     Doubles delayed = light_delayed_times();
+    if (collision_event_display) {
+        for (int body : {collision_event_display->first_body, collision_event_display->second_body}) {
+            const int resolved_body = resolve_collision_follow_body(body);
+            if (resolved_body >= 0 && resolved_body < NUM_BODIES)
+                delayed[resolved_body] = simulation_years;
+        }
+    }
     const auto first = history_times.begin();
     const auto last = history_times.begin() + history_length;
     const int count = visible_body_count();
@@ -2456,14 +4335,30 @@ static void update_trails(const Vec3s& displayed_positions, const Doubles& displ
     for (int i = 0; i < count; ++i) {
         std::vector<float>& data = staged[i];
         data.clear();
-        if (!body_active[i] || body_is_proxy[i] || (i < NUM_STARS && !star_should_render(i))) continue;
+        if (!body_active[i] || (i < NUM_STARS && !star_should_render(i))) continue;
 
         int cut = static_cast<int>(std::upper_bound(first, last, delayed[i]) - first);
         if (history_length < 2 || cut < 1) continue;
 
+        int first_row = 0;
+        const int moon_start = NUM_STARS + NUM_PLANETS;
+        if (i >= moon_start) {
+            int moon = i - moon_start;
+            int parent = moon_parent_body_indices[moon];
+            double orbit_radius = moon_orbit_radii[moon];
+            double central_mass = masses[parent] + masses[i];
+            if (orbit_radius > 0.0 && central_mass > 0.0) {
+                double orbital_period =
+                    2.0 * PI * std::sqrt(orbit_radius * orbit_radius * orbit_radius /
+                                         (G * central_mass));
+                auto recent = std::lower_bound(first, first + cut, delayed[i] - orbital_period);
+                first_row = std::max(0, static_cast<int>(recent - first) - 1);
+            }
+        }
+
         Vec3s points;
-        points.reserve(cut + 1);
-        for (int r = 0; r < cut; ++r) points.push_back(history_at(r, i));
+        points.reserve(cut - first_row + 1);
+        for (int r = first_row; r < cut; ++r) points.push_back(history_at(r, i));
         points.push_back(displayed_positions[i]);
         points = smooth_trail_points(points);
         points = trim_trail_at_body(points, displayed_positions[i], displayed_radii[i]);
@@ -2515,60 +4410,48 @@ static bool mouse_down = false;  // left button pressed in the scene, not over t
 static bool right_mouse_down = false;  // right button pressed in the scene, not over the panel
 static double last_mouse_x = 0.0, last_mouse_y = 0.0, press_x = 0.0, press_y = 0.0;
 static double last_escape_press = -std::numeric_limits<double>::infinity();
+static int drag_candidate_body = -1;
+static int dragged_body = -1;
+static bool object_dragging = false;
+static bool resume_simulation_after_drag = false;
+static Vec3 drag_plane_center, drag_plane_normal, drag_grab_offset;
+static double drag_reference_depth = 0.0;
 
-// Follow camera: orbit a body ("body") or a system's centre of mass ("system").
-enum class FollowMode { None, Body, System };
+// Follow camera: orbit a body, a system's centre of mass, or a collision pair.
+enum class FollowMode { None, Body, System, Collision };
 static FollowMode follow_mode = FollowMode::None;
 static int follow_index = 0;
+static int collision_follow_first = -1;
+static int collision_follow_second = -1;
 static double follow_distance = 1.0;
 static std::vector<std::vector<int>> system_body_indices;
 
 static void switch_generated_system(int system_index) {
-    if (system_index == active_generated_system) return;
-    if (active_generated_system > 0) stream_system_planets(active_generated_system, false);
+    if (system_index < 0 || system_index >= static_cast<int>(system_planet_indices.size()))
+        system_index = 0;
+    for (size_t system = 1; system < system_planet_indices.size(); ++system)
+        stream_system_planets(static_cast<int>(system), static_cast<int>(system) == system_index);
+    if (active_generated_system != system_index) cached_acceleration.reset();
     active_generated_system = system_index;
-    if (active_generated_system > 0) stream_system_planets(active_generated_system, true);
-    if (atmospheres_initialized) rebuild_atmospheres();
-}
-
-static void update_streamed_system_for_camera() {
-    int nearest = -1;
-    double nearest_distance2 = std::numeric_limits<double>::infinity();
-    for (size_t s = 1; s < system_star_indices.size(); ++s) {
-        Vec3 center = weighted_average(positions, masses, system_star_indices[s]);
-        double distance2 = dot(camera_position - center, camera_position - center);
-        double activation_distance = std::max(12.0, system_recipes[s].outer_orbit * 5.0 + 2.0);
-        if (distance2 <= activation_distance * activation_distance && distance2 < nearest_distance2) {
-            nearest = static_cast<int>(s);
-            nearest_distance2 = distance2;
-        }
-    }
-    switch_generated_system(nearest);
+    update_active_relativistic_system();
 }
 
 static void update_active_relativistic_system() {
-    if (system_body_indices.empty()) return;
-    update_streamed_system_for_camera();
-
-    // The camera-nearest system is active; every system still receives global Newtonian gravity.
-    int nearest = -1;
-    double nearest_distance2 = std::numeric_limits<double>::infinity();
-    for (size_t s = 0; s < system_body_indices.size(); ++s) {
-        Vec3 center = weighted_average(positions, masses, system_body_indices[s]);
-        double distance2 = dot(camera_position - center, camera_position - center);
-        if (distance2 < nearest_distance2) {
-            nearest = static_cast<int>(s);
-            nearest_distance2 = distance2;
-        }
-    }
-
-    active_relativistic_system = nearest;
     std::vector<int> relativistic_bodies;
-    for (int body : system_body_indices[static_cast<size_t>(nearest)])
-        if (body_active[body] && !body_is_proxy[body]) relativistic_bodies.push_back(body);
+    const int system = std::max(active_generated_system, 0);
+    for (int body = 0; body < NUM_BODIES; ++body)
+        if (body_active[body] && masses[body] > 0.0 && !body_is_proxy[body] &&
+            body_system.size() == static_cast<size_t>(NUM_BODIES) && body_system[body] == system)
+            relativistic_bodies.push_back(static_cast<int>(body));
+    for (int slot = 0; slot < MAX_DEBRIS_BODIES; ++slot) {
+        const int body = debris_body_index(slot);
+        if (body_active[body] && masses[body] > 0.0 &&
+            debris_thermal_state[static_cast<size_t>(slot)].system_index == system)
+            relativistic_bodies.push_back(body);
+    }
     if (relativistic_bodies != active_relativistic_bodies) {
         active_relativistic_bodies = std::move(relativistic_bodies);
-        invalidate_physics_cache();
+        cached_acceleration.reset();
     }
 }
 
@@ -2592,6 +4475,7 @@ static void select_body(int index);
 static void toggle_pause();
 static void cycle_ui_mode();
 static void toggle_follow_selected();
+static void stop_following();
 static double follow_minimum_distance();
 
 static void sync_mouse_down(GLFWwindow* w) {
@@ -2600,8 +4484,89 @@ static void sync_mouse_down(GLFWwindow* w) {
                  glfwGetMouseButton(w, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
     right_mouse_down = capture &&
                        glfwGetMouseButton(w, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+    drag_candidate_body = -1;
 
     glfwGetCursorPos(w, &last_mouse_x, &last_mouse_y);
+}
+
+static Vec3 cursor_ray(double x, double y) {
+    auto [scene_width, height] = ui_layout();
+    double tan_half = std::tan(FOV_DEGREES * PI / 180.0 / 2.0);
+    auto [forward, right, up] = camera_basis();
+    double ndc_x = 2.0 * x / scene_width - 1.0;
+    double ndc_y = 1.0 - 2.0 * y / height;
+    Vec3 ray = forward + (right * ndc_x * scene_width / height + up * ndc_y) * tan_half;
+    return ray / norm(ray);
+}
+
+static bool cursor_plane_intersection(double x, double y, const Vec3& plane_center,
+                                     const Vec3& plane_normal, Vec3& intersection) {
+    Vec3 ray = cursor_ray(x, y);
+    double denominator = dot(ray, plane_normal);
+    if (std::fabs(denominator) < 1e-8) return false;
+    double distance = dot(plane_center - camera_position, plane_normal) / denominator;
+    if (!(distance > 0.0)) return false;
+    intersection = camera_position + ray * distance;
+    return true;
+}
+
+static bool begin_object_drag(int body) {
+    if (pending_collision || body < 0 || body >= visible_body_count() || !body_active[body] || body_is_proxy[body])
+        return false;
+    stop_following();
+    drag_plane_center = camera_body_positions[body];
+    drag_plane_normal = get_camera_forward();
+    drag_reference_depth = std::max(dot(drag_plane_center - camera_position, drag_plane_normal),
+                                    camera_body_radii[body]);
+    Vec3 initial_intersection;
+    if (!cursor_plane_intersection(press_x, press_y, drag_plane_center, drag_plane_normal,
+                                   initial_intersection))
+        return false;
+    drag_grab_offset = drag_plane_center - initial_intersection;
+    dragged_body = body;
+    object_dragging = true;
+    resume_simulation_after_drag = !paused;
+    paused = true;
+    select_body(body);
+    return true;
+}
+
+static void move_dragged_body(double x, double y, double dy) {
+    if (!object_dragging || dragged_body < 0) return;
+    if (key_held(GLFW_KEY_LEFT_SHIFT) || key_held(GLFW_KEY_RIGHT_SHIFT)) {
+        auto [scene_width, height] = ui_layout();
+        (void)scene_width;
+        const double world_per_pixel =
+            2.0 * std::tan(FOV_DEGREES * PI / 180.0 / 2.0) * drag_reference_depth / height;
+        drag_plane_center -= drag_plane_normal * (dy * world_per_pixel);
+    }
+
+    Vec3 intersection;
+    if (!cursor_plane_intersection(x, y, drag_plane_center, drag_plane_normal, intersection))
+        return;
+    Vec3 position = intersection + drag_grab_offset;
+    if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z))
+        return;
+    if (dot(position - positions[dragged_body], position - positions[dragged_body]) < 1e-28)
+        return;
+
+    positions[dragged_body] = position;
+    forget_history(dragged_body);
+    invalidate_physics_cache();
+    streamed_state_changed = true;
+    last_trail_update = 0.0;
+}
+
+static void end_object_drag() {
+    if (!object_dragging) return;
+    object_dragging = false;
+    dragged_body = -1;
+    drag_candidate_body = -1;
+    mouse_down = false;
+    paused = !resume_simulation_after_drag;
+    streamed_state_changed = true;
+    last_trail_update = 0.0;
+    invalidate_physics_cache();
 }
 
 // Nearest visible body under the cursor (window coordinates), or -1.
@@ -2610,11 +4575,7 @@ static int pick_body(double x, double y) {
     if (x >= scene_width) return -1;
 
     double tan_half = std::tan(FOV_DEGREES * PI / 180.0 / 2.0);
-    auto [forward, right, up] = camera_basis();
-    double ndc_x = 2.0 * x / scene_width - 1.0;
-    double ndc_y = 1.0 - 2.0 * y / height;
-    Vec3 ray = forward + (right * ndc_x * scene_width / height + up * ndc_y) * tan_half;
-    ray /= norm(ray);
+    Vec3 ray = cursor_ray(x, y);
 
     int count = visible_body_count();
     int best = -1;
@@ -2634,7 +4595,7 @@ static int pick_body(double x, double y) {
     return best;
 }
 
-// Drag in the scene to look; a short click selects the body under the cursor.
+// Drag a picked body; left-drag on empty space rotates the camera.
 static void mouse_button_callback(GLFWwindow* w, int button, int action, int) {
     double x, y;
     glfwGetCursorPos(w, &x, &y);
@@ -2644,11 +4605,26 @@ static void mouse_button_callback(GLFWwindow* w, int button, int action, int) {
             mouse_down = !ui_wants_mouse();
             press_x = x;
             press_y = y;
+            drag_candidate_body = mouse_down ? pick_body(x, y) : -1;
         } else if (action == GLFW_RELEASE && mouse_down) {
-            mouse_down = false;
-
-            if (std::hypot(x - press_x, y - press_y) < CLICK_PIXELS)
-                select_body(pick_body(x, y));
+            if (object_dragging) {
+                move_dragged_body(x, y, y - last_mouse_y);
+                end_object_drag();
+            } else if (drag_candidate_body >= 0 &&
+                       std::hypot(x - press_x, y - press_y) >= CLICK_PIXELS) {
+                if (begin_object_drag(drag_candidate_body)) {
+                    move_dragged_body(x, y, y - last_mouse_y);
+                    end_object_drag();
+                } else {
+                    select_body(pick_body(x, y));
+                    mouse_down = false;
+                    drag_candidate_body = -1;
+                }
+            } else {
+                select_body(drag_candidate_body >= 0 ? drag_candidate_body : pick_body(x, y));
+                mouse_down = false;
+                drag_candidate_body = -1;
+            }
         }
     } else if (button == GLFW_MOUSE_BUTTON_RIGHT) {
         if (action == GLFW_PRESS)
@@ -2665,6 +4641,7 @@ static void window_focus_callback(GLFWwindow* w, int focused) {
     if (focused) {
         sync_mouse_down(w);
     } else {
+        end_object_drag();
         mouse_down = false;
         right_mouse_down = false;
     }
@@ -2682,7 +4659,7 @@ static void key_callback(GLFWwindow* w, int key, int, int action, int) {
             glfwSetWindowShouldClose(w, GLFW_TRUE);
         else
             last_escape_press = now;
-    } else if (ui_wants_keyboard()) {
+    } else if (object_dragging || ui_wants_keyboard()) {
         return;
     } else if (key == GLFW_KEY_P) {
         toggle_pause();
@@ -2704,10 +4681,17 @@ static void cursor_position_callback(GLFWwindow*, double x, double y) {
     double dy = y - last_mouse_y;
 
     if (mouse_down) {
-        // Left-drag: retain the existing camera rotation.
-        camera_yaw += dx * MOUSE_SENSITIVITY;
-        camera_pitch -= dy * MOUSE_SENSITIVITY;
-        camera_pitch = std::clamp(camera_pitch, -1.5, 1.5);
+        if (object_dragging) {
+            move_dragged_body(x, y, dy);
+        } else if (drag_candidate_body >= 0) {
+            if (std::hypot(x - press_x, y - press_y) >= CLICK_PIXELS &&
+                begin_object_drag(drag_candidate_body))
+                move_dragged_body(x, y, dy);
+        } else {
+            camera_yaw += dx * MOUSE_SENSITIVITY;
+            camera_pitch -= dy * MOUSE_SENSITIVITY;
+            camera_pitch = std::clamp(camera_pitch, -1.5, 1.5);
+        }
     } else if (right_mouse_down) {
         // Right-drag: translate relative to the current camera orientation.
         auto [forward, right, up] = camera_basis();
@@ -2723,7 +4707,7 @@ static void cursor_position_callback(GLFWwindow*, double x, double y) {
     last_mouse_y = y;
 }
 
-static double camera_clearance(double radius) { return radius + std::max(radius * 0.05, 1e-3); }
+static double camera_clearance(double radius) { return radius + std::max(radius * 0.05, 1e-12); }
 
 // Push the camera out of any visible body it ended up inside.
 static void constrain_camera_to_bodies(const Vec3s& centers, const Doubles& radii) {
@@ -2746,9 +4730,10 @@ static void constrain_camera_to_bodies(const Vec3s& centers, const Doubles& radi
 static Vec3 resolve_camera_motion(Vec3 start, Vec3 end, const Vec3s& centers, const Doubles& radii) {
     Vec3 displacement = end - start;
     double displacement_squared = dot(displacement, displacement);
-    if (displacement_squared < 1e-20) return end;
+    if (displacement_squared < 1e-30) return end;
 
     double earliest_intersection = 1.0;
+    double earliest_safe_radius = 0.0;
     double displacement_length = std::sqrt(displacement_squared);
     int count = visible_body_count();
     for (int i = 0; i < count; ++i) {
@@ -2756,8 +4741,11 @@ static Vec3 resolve_camera_motion(Vec3 start, Vec3 end, const Vec3s& centers, co
         Vec3 relative_start = start - centers[i];
         double quadratic_c = dot(relative_start, relative_start) - safe_radius * safe_radius;
         double quadratic_b = 2.0 * dot(relative_start, displacement);
-        if (quadratic_c <= 1e-10) {
-            if (quadratic_b < 0.0) earliest_intersection = 0.0;
+        if (quadratic_c <= 0.0) {
+            if (quadratic_b < 0.0) {
+                earliest_intersection = 0.0;
+                earliest_safe_radius = safe_radius;
+            }
             continue;
         }
 
@@ -2765,11 +4753,15 @@ static Vec3 resolve_camera_motion(Vec3 start, Vec3 end, const Vec3s& centers, co
         if (discriminant < 0.0) continue;
 
         double intersection = (-quadratic_b - std::sqrt(discriminant)) / (2.0 * displacement_squared);
-        if (0.0 <= intersection && intersection < earliest_intersection) earliest_intersection = intersection;
+        if (0.0 <= intersection && intersection < earliest_intersection) {
+            earliest_intersection = intersection;
+            earliest_safe_radius = safe_radius;
+        }
     }
 
     if (earliest_intersection < 1.0) {
-        double safe_fraction = std::max(0.0, earliest_intersection - 1e-3 / displacement_length);
+        double safe_fraction =
+            std::max(0.0, earliest_intersection - earliest_safe_radius * 1e-3 / displacement_length);
         return start + displacement * safe_fraction;
     }
     return end;
@@ -2782,8 +4774,51 @@ static void move_camera_by(Vec3 displacement) {
     camera_position = resolve_camera_motion(start, start + displacement, camera_body_positions, camera_body_radii);
 }
 
+static int resolve_collision_follow_body(int body) {
+    if (body < 0 || body >= NUM_BODIES) return -1;
+    for (int depth = 0; depth < NUM_BODIES; ++depth) {
+        if (body < static_cast<int>(body_active.size()) && body_active[body] && !body_is_proxy[body])
+            return body;
+        if (body >= static_cast<int>(body_merged_into.size()) || body_merged_into[body] < 0)
+            return -1;
+        body = body_merged_into[body];
+        if (body < 0 || body >= NUM_BODIES) return -1;
+    }
+    return -1;
+}
+
+static bool collision_follow_target(Vec3& target) {
+    const int first = resolve_collision_follow_body(collision_follow_first);
+    const int second = resolve_collision_follow_body(collision_follow_second);
+    if (first < 0 && second < 0) return false;
+    if (first < 0) {
+        target = camera_body_positions[second];
+        return true;
+    }
+    if (second < 0 || first == second) {
+        target = camera_body_positions[first];
+        return true;
+    }
+    const double total_mass = masses[first] + masses[second];
+    target = total_mass > 0.0
+                 ? (camera_body_positions[first] * masses[first] +
+                    camera_body_positions[second] * masses[second]) / total_mass
+                 : (camera_body_positions[first] + camera_body_positions[second]) * 0.5;
+    return true;
+}
+
+static double collision_follow_radius() {
+    const int first = resolve_collision_follow_body(collision_follow_first);
+    const int second = resolve_collision_follow_body(collision_follow_second);
+    if (first < 0 && second < 0) return 0.0;
+    if (first < 0) return camera_body_radii[second];
+    if (second < 0 || first == second) return camera_body_radii[first];
+    return camera_body_radii[first] + camera_body_radii[second];
+}
+
 static double follow_minimum_distance() {
     if (follow_mode == FollowMode::Body) return camera_clearance(camera_body_radii[follow_index]) * 1.5;
+    if (follow_mode == FollowMode::Collision) return camera_clearance(collision_follow_radius()) * 1.5;
     return 0.05;
 }
 
@@ -2802,11 +4837,11 @@ static double camera_navigation_scale() {
     if (!std::isfinite(nearest_surface_distance))
         return 0.1;
 
-    return std::clamp(nearest_surface_distance * 0.08, 1e-5, 0.5);
+    return std::clamp(nearest_surface_distance * 0.08, 1e-12, 0.5);
 }
 
 static void scroll_callback(GLFWwindow*, double, double y_offset) {
-    if (ui_wants_mouse()) return;
+    if (ui_wants_mouse() || object_dragging) return;
 
     if (follow_mode == FollowMode::None) {
         double step = camera_navigation_scale();
@@ -2821,6 +4856,11 @@ static void scroll_callback(GLFWwindow*, double, double y_offset) {
 
 static Vec3 follow_target() {
     if (follow_mode == FollowMode::Body) return camera_body_positions[follow_index];
+    if (follow_mode == FollowMode::Collision) {
+        Vec3 target;
+        if (collision_follow_target(target)) return target;
+        return {};
+    }
     return weighted_average(camera_body_positions, masses, system_body_indices[follow_index]);
 }
 
@@ -2841,6 +4881,46 @@ static void start_following(FollowMode mode, int index) {
 
 static void stop_following() { follow_mode = FollowMode::None; }
 
+static std::pair<Vec3s, Doubles> displayed_state();
+
+static void focus_on_collision(int first_body, int second_body) {
+    collision_follow_first = first_body;
+    collision_follow_second = second_body;
+    auto [shown_positions, shown_radii] = displayed_state();
+    camera_body_positions = std::move(shown_positions);
+    camera_body_radii = std::move(shown_radii);
+
+    follow_mode = FollowMode::Collision;
+    Vec3 center;
+    if (!collision_follow_target(center)) {
+        stop_following();
+        return;
+    }
+    const double pair_radius = collision_follow_radius();
+    follow_distance = std::max(pair_radius * 8.0, camera_clearance(pair_radius) * 1.5);
+    Vec3 direction = center - camera_position;
+    double distance = norm(direction);
+    if (distance < 1e-12) direction = {0.0, 0.0, -1.0};
+    else direction /= distance;
+    camera_yaw = std::atan2(direction.z, direction.x);
+    camera_pitch = std::clamp(std::asin(direction.y), -1.5, 1.5);
+    camera_position = center - get_camera_forward() * follow_distance;
+}
+
+static void clear_collision_focus() {
+    if (follow_mode == FollowMode::Collision) stop_following();
+    collision_follow_first = -1;
+    collision_follow_second = -1;
+}
+
+static void start_following_collision() {
+    if (collision_follow_first < 0 || collision_follow_second < 0) {
+        show_status("No collision preset is active.");
+        return;
+    }
+    focus_on_collision(collision_follow_first, collision_follow_second);
+}
+
 static void toggle_follow_selected() {
     if (follow_mode == FollowMode::Body && follow_index == selected_body)
         stop_following();
@@ -2854,6 +4934,13 @@ static void update_follow_camera() {
         (follow_index >= visible_body_count() || !body_active[follow_index] || body_is_proxy[follow_index])) {
         stop_following();
         return;
+    }
+    if (follow_mode == FollowMode::Collision) {
+        Vec3 target;
+        if (!collision_follow_target(target)) {
+            stop_following();
+            return;
+        }
     }
     camera_position = follow_target() - get_camera_forward() * follow_distance;
 }
@@ -2875,7 +4962,35 @@ static void travel_to_system(int system_index) {
     camera_pitch = std::asin(direction.y);
 }
 
+static void travel_to_body(int body_index) {
+    if (body_index < 0 || body_index >= NUM_BODIES) return;
+
+    if (body_merged_into[body_index] >= 0) {
+        const int remnant = body_merged_into[body_index];
+        travel_to_body(remnant);
+        show_status(body_names[body_index] + "; travelling to " + body_names[remnant] + ".");
+        return;
+    }
+
+    stop_following();
+    int system_index = body_system[body_index];
+    if (system_index > 0) switch_generated_system(system_index);
+    if (!body_active[body_index] || body_is_proxy[body_index]) {
+        show_status("That body is not currently available to travel to.");
+        return;
+    }
+
+    if (body_index >= NUM_STARS) show_planets = true;
+    auto [shown_positions, shown_radii] = displayed_state();
+    camera_body_positions = std::move(shown_positions);
+    camera_body_radii = std::move(shown_radii);
+    select_body(body_index);
+    start_following(FollowMode::Body, body_index);
+    show_status("Travelling to " + body_names[body_index] + ".");
+}
+
 static void update_camera(double delta_time) {
+    if (object_dragging) return;
     auto [forward, right, up] = camera_basis();
     Vec3 movement = forward * (key_held(GLFW_KEY_W) - key_held(GLFW_KEY_S)) +
                     right * (key_held(GLFW_KEY_D) - key_held(GLFW_KEY_A)) +
@@ -2890,6 +5005,25 @@ static void update_camera(double delta_time) {
     bool boosted = key_held(GLFW_KEY_LEFT_SHIFT) || key_held(GLFW_KEY_RIGHT_SHIFT);
     double speed = CAMERA_SPEED * (boosted ? CAMERA_BOOST : 1.0);
     move_camera_by(movement / length * speed * delta_time);
+}
+
+static void update_streamed_system_for_camera() {
+    if (system_star_indices.empty()) return;
+    int nearest_system = 0;
+    double nearest_distance = std::numeric_limits<double>::infinity();
+    double active_distance = std::numeric_limits<double>::infinity();
+    for (size_t system = 0; system < system_star_indices.size(); ++system) {
+        const Vec3 center = weighted_average(positions, masses, system_star_indices[system]);
+        const double distance = norm(camera_position - center);
+        if (distance < nearest_distance) {
+            nearest_distance = distance;
+            nearest_system = static_cast<int>(system);
+        }
+        if (static_cast<int>(system) == active_generated_system) active_distance = distance;
+    }
+    if (nearest_system != active_generated_system &&
+        (active_generated_system < 0 || nearest_distance < active_distance * 0.75))
+        switch_generated_system(nearest_system);
 }
 
 // ============================================================
@@ -3038,7 +5172,9 @@ static const std::vector<std::pair<const char*, const char*>> KEY_HELP = {
     {"Esc twice", "quit"},
 };
 
-static void set_paused(bool value) { paused = value; }
+static void set_paused(bool value) {
+    paused = value;
+}
 static void toggle_pause() { set_paused(!paused); }
 
 static void show_status(const std::string& message) {
@@ -3046,7 +5182,10 @@ static void show_status(const std::string& message) {
     status_message = message;
 }
 
-static void set_time_scale(double value) { time_scale = value; }
+static void set_time_scale(double value) {
+    if (std::isfinite(value))
+        time_scale = std::clamp(value, 0.01, 10.0);
+}
 
 static void cycle_ui_mode() { ui_mode = static_cast<UiMode>((static_cast<int>(ui_mode) + 1) % 3); }
 
@@ -3341,11 +5480,16 @@ static void draw_simulation_tab() {
         ImGui::EndTable();
     }
     note(SCENARIO_NOTES.at(scenario_name));
+    if (collision_preset_for(scenario_name))
+        note("Collision playback uses a fine timestep and at most 0.5× speed so the approach and impact "
+             "are visible. Contact deformation evolves automatically for about 1.25 seconds before "
+             "the collision products continue under physics.");
 
     heading("Integration");
     if (begin_form("integration")) {
         form_row("Integrator");
         std::vector<std::string> names = integrator_names();
+        names.erase(std::remove(names.begin(), names.end(), "Yoshida (4th order, symplectic)"), names.end());
         int index = static_cast<int>(std::find(names.begin(), names.end(), integrator_name) - names.begin());
         if (combo("##integrator", index, names)) set_integrator(names[index]);
 
@@ -3362,11 +5506,14 @@ static void draw_simulation_tab() {
 
         form_row("Time speed");
         float speed = static_cast<float>(time_scale);
-        if (ImGui::SliderFloat("##speed", &speed, 0.1f, 10.0f, "×%.1f")) set_time_scale(speed);
+        if (ImGui::SliderFloat("##speed", &speed, 0.01f, 10.0f, "×%.2f",
+                               ImGuiSliderFlags_Logarithmic))
+            set_time_scale(speed);
         ImGui::EndTable();
     }
-    int steps = std::max(1, static_cast<int>(STEPS_PER_FRAME * time_scale));
-    note(fmt("%d steps of dt per frame, %.1e yr of simulated time per frame.", steps, steps * DT));
+    double nominal_steps = STEPS_PER_FRAME * time_scale;
+    note(fmt("%.2f nominal steps of dt per frame (%.1e yr/frame on average).",
+             nominal_steps, nominal_steps * DT));
 }
 
 static std::string short_body_name(int body_index) {
@@ -3378,51 +5525,116 @@ static std::string short_body_name(int body_index) {
     return all_digits ? "Planet " + name : name;
 }
 
+static std::string planet_ui_name(int planet) {
+    const int body_index = NUM_STARS + planet;
+    const int system_index = body_system[body_index];
+    std::string name = !body_names[body_index].empty() && !body_is_proxy[body_index]
+                           ? short_body_name(body_index)
+                           : planet_names[planet];
+    const std::string prefix = system_names[system_index] + " ";
+    if (name.rfind(prefix, 0) == 0) name = name.substr(prefix.size());
+
+    if (body_merged_into[body_index] >= 0)
+        return name + " (merged into " +
+               short_body_name(body_merged_into[body_index]) + ")";
+    if (body_is_proxy[body_index] && !system_generated[system_index])
+        return name + " (dormant; represented by system proxy)";
+    if (!body_active[body_index])
+        return name + " (dormant)";
+    return name;
+}
+
+static std::string body_ui_name(int body_index) {
+    if (body_index < NUM_STARS) return short_body_name(body_index);
+    if (body_index < NUM_STARS + NUM_PLANETS)
+        return planet_ui_name(body_index - NUM_STARS);
+
+    const int moon_start = NUM_STARS + NUM_PLANETS;
+    int moon = body_index - moon_start;
+    std::string name = body_names[body_index].empty()
+                           ? moon_names[moon]
+                           : short_body_name(body_index);
+    const std::string prefix = system_names[body_system[body_index]] + " ";
+    if (name.rfind(prefix, 0) == 0) name = name.substr(prefix.size());
+    if (body_merged_into[body_index] >= 0)
+        name += " (merged into " + short_body_name(body_merged_into[body_index]) + ")";
+    else if (!body_active[body_index])
+        name += " (dormant)";
+    return name;
+}
+
 static void draw_ephemeris_table(int system_index) {
     const auto& members = system_body_indices[system_index];
-    int active_rows = 0;
-    for (int body : members)
-        if (body_active[body]) ++active_rows;
     ImGuiTableFlags flags =
         ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_BordersOuterH | ImGuiTableFlags_ScrollY;
     float row_height = ImGui::GetFrameHeight();
-    int visible_rows = std::min(active_rows, 7) + 1;
-    if (!ImGui::BeginTable("ephemeris", 3, flags, ImVec2(0, visible_rows * row_height))) return;
+    int visible_rows = std::min(static_cast<int>(members.size()), 7) + 1;
+    if (!ImGui::BeginTable("ephemeris", 4, flags, ImVec2(0, visible_rows * row_height))) return;
     ImGui::TableSetupScrollFreeze(0, 1);
     ImGui::TableSetupColumn("Body", ImGuiTableColumnFlags_WidthStretch);
     ImGui::TableSetupColumn("Mass (solar)", ImGuiTableColumnFlags_WidthFixed);
     ImGui::TableSetupColumn("|v| (AU/yr)", ImGuiTableColumnFlags_WidthFixed);
+    ImGui::TableSetupColumn("Camera", ImGuiTableColumnFlags_WidthFixed, 58 * ui_scale);
     ImGui::PushStyleColor(ImGuiCol_Text, color(TEXT_SOFT));
     ImGui::TableHeadersRow();
     ImGui::PopStyleColor();
 
     for (int body_index : members) {
-        if (!body_active[body_index]) continue;
         ImGui::TableNextRow();
         ImGui::TableNextColumn();
-        bool proxy = body_is_proxy[body_index];
-        ImGuiSelectableFlags select_flags =
-            ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap;
+        bool active = body_active[body_index] != 0;
+        bool proxy = active && body_is_proxy[body_index];
+        ImGuiSelectableFlags select_flags = 0;
         if (proxy) select_flags |= ImGuiSelectableFlags_Disabled;
-        bool clicked = ImGui::Selectable(fmt("##row%d", body_index).c_str(), body_index == selected_body, select_flags);
+        ImGui::PushID(body_index);
+        bool clicked = ImGui::Selectable("##body", body_index == selected_body, select_flags);
         if (clicked && !proxy) select_body(body_index);
         ImGui::SameLine();
-        swatch(body_colors[body_index]);
-        ImGui::TextUnformatted(short_body_name(body_index).c_str());
+        if (active && !proxy) swatch(body_colors[body_index]);
+        ImGui::TextUnformatted(body_ui_name(body_index).c_str());
         ImGui::TableNextColumn();
-        text_right(fmt("%.3e", masses[body_index]));
+        if (active && !proxy) text_right(fmt("%.3e", masses[body_index]));
+        else text_right("--");
         ImGui::TableNextColumn();
-        text_right(fmt("%.3f", norm(velocities[body_index])));
+        if (active && !proxy) text_right(fmt("%.3f", norm(velocities[body_index])));
+        else text_right("--");
+        ImGui::TableNextColumn();
+        if (ImGui::Button("Travel", ImVec2(-1, 0))) travel_to_body(body_index);
+        ImGui::PopID();
     }
     ImGui::EndTable();
 }
 
 // The selected body as a live ephemeris entry; every value can be edited.
 static void draw_body_entry(int body_index) {
-    heading(body_names[body_index]);
+    if (body_merged_into[body_index] >= 0) {
+        heading(body_ui_name(body_index));
+        note("This body no longer exists independently; it merged into " +
+             short_body_name(body_merged_into[body_index]) + ".");
+        if (ImGui::Button("Travel to remnant", ImVec2(-1, 0))) travel_to_body(body_index);
+        return;
+    }
+
+    heading(body_names[body_index].empty() ? body_ui_name(body_index) : body_names[body_index]);
     swatch(body_colors[body_index]);
-    std::string kind = body_index < NUM_STARS ? stellar_type_name(star_types[body_index]) : "planet";
-    note(kind + " in " + system_names[body_system[body_index]]);
+
+    std::string kind;
+
+    if (body_index < NUM_STARS) {
+        kind = stellar_type_name(star_types[body_index]);
+    } else if (body_index < NUM_STARS + NUM_PLANETS) {
+        kind = "planet";
+    } else {
+        kind = "moon";
+    }
+
+    if (body_index >= NUM_STARS + NUM_PLANETS) {
+        int moon = body_index - NUM_STARS - NUM_PLANETS;
+        int parent = moon_parent_body_indices[moon];
+        note(kind + " orbiting " + body_names[parent] + " in " + system_names[body_system[body_index]]);
+    } else {
+        note(kind + " in " + system_names[body_system[body_index]]);
+    }
 
     ImGuiTableFlags flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_BordersOuterH;
     if (ImGui::BeginTable("entry", 3, flags)) {
@@ -3476,8 +5688,7 @@ static void draw_body_entry(int body_index) {
             const char* value_format;
             double step;
         };
-        for (const Row& r : {Row{"size", "Radius ×", "%.2f", 0.1},
-                             Row{"rotation_period", "Spin (days)", "%.4f",
+        for (const Row& r : {Row{"rotation_period", "Spin (days)", "%.4f",
                                  std::max(period * 0.01, MIN_ROTATION_PERIOD_DAYS)}}) {
             form_row(r.label);
             auto value = edit_float(std::string("##") + r.property_name, body_value(r.property_name, body_index),
@@ -3489,6 +5700,7 @@ static void draw_body_entry(int body_index) {
 
     bool following = follow_mode == FollowMode::Body && follow_index == body_index;
     float width = ImGui::GetContentRegionAvail().x;
+    if (ImGui::Button("Travel to object", ImVec2(width, 0))) travel_to_body(body_index);
     if (ImGui::Button(following ? "Stop following  (F)" : "Follow  (F)", ImVec2(width, 0))) toggle_follow_selected();
 }
 
@@ -3502,11 +5714,27 @@ static void draw_bodies_tab() {
         if (ImGui::Button("Travel", ImVec2(-1, 0))) travel_to_system(listed_system);
         ImGui::EndTable();
     }
-    if (listed_system > 0 && !system_generated[listed_system])
-        note("Dormant: the stars remain in the gravity model; the planets are represented by a barycentric mass proxy.");
+    int debris_count = 0;
+    int sph_fluid_count = 0;
+    double debris_mass = 0.0;
+    for (int slot = 0; slot < MAX_DEBRIS_BODIES; ++slot) {
+        int body = debris_body_index(slot);
+        if (!body_active[body]) continue;
+        ++debris_count;
+        debris_mass += masses[body];
+        if (debris_thermal_state[static_cast<size_t>(slot)].vapor_fraction > 0.02) ++sph_fluid_count;
+    }
+    if (debris_count > 0) {
+        note(fmt("Debris field: %d gravitating fragments; total mass %.3e solar masses.",
+                 debris_count, debris_mass));
+        note(fmt("SPH hydrodynamics active for %d vapor-rich fluid particles.", sph_fluid_count));
+    }
     draw_ephemeris_table(listed_system);
 
-    if (selected_body < 0 || !body_active[selected_body] || body_is_proxy[selected_body]) {
+    if (selected_body >= 0 && !body_active[selected_body]) {
+        heading(body_ui_name(selected_body));
+        note("This body is dormant. Use its Travel button to generate the system and inspect it.");
+    } else if (selected_body < 0 || body_is_proxy[selected_body]) {
         heading("Entry");
         note("Click a body in the sky, or a row above, to open its entry.");
     } else {
@@ -3537,18 +5765,13 @@ static void draw_lighting_options() {
 
 static void draw_view_tab() {
     heading("Display");
-    note("Visual only; the physics is unchanged.");
+    note("Meshes use physical collision radii. Travel to small bodies to view them up close.");
+    note("Left-drag a body to move it; hold Shift and drag vertically to change its depth.");
     if (begin_form("display_options")) {
         form_row("Trajectories");
         ImGui::Checkbox("##trails", &show_trails);
         form_row("Planets");
         ImGui::Checkbox("##planets", &show_planets);
-        form_row("Star size");
-        float s = static_cast<float>(star_scale);
-        if (ImGui::SliderFloat("##star_scale", &s, 0.25f, 4.0f, "×%.2f")) star_scale = s;
-        form_row("Planet size");
-        float p = static_cast<float>(planet_scale);
-        if (ImGui::SliderFloat("##planet_scale", &p, 0.25f, 4.0f, "×%.2f")) planet_scale = p;
         ImGui::EndTable();
     }
 
@@ -3560,8 +5783,10 @@ static void draw_view_tab() {
         int current;
         if (follow_mode == FollowMode::Body)
             current = 1;
+        else if (follow_mode == FollowMode::Collision)
+            current = 2;
         else if (follow_mode == FollowMode::System)
-            current = 2 + follow_index;
+            current = 3 + follow_index;
         else
             current = 0;
         if (combo("##follow", current, FOLLOW_OPTIONS)) {
@@ -3572,8 +5797,10 @@ static void draw_view_tab() {
                     show_status("Select a body first: click it in the sky.");
                 else
                     start_following(FollowMode::Body, selected_body);
+            } else if (current == 2) {
+                start_following_collision();
             } else {
-                start_following(FollowMode::System, current - 2);
+                start_following(FollowMode::System, current - 3);
             }
         }
         ImGui::EndTable();
@@ -3593,10 +5820,11 @@ static void draw_diagnostics_tab() {
     heading("Conservation");
     note("Drift since the baseline. The baseline resets after Reset, a body edit, "
          "or a change of integrator or dt.");
-    note("The active system's 2.5PN radiation reaction physically removes orbital energy; "
-         "the displayed conservation values remain Newtonian diagnostics.");
+    note("Energy includes Newtonian orbit, spin, tracked internal heat, cooling and floor-energy "
+         "accounting. Collision residual is separate; PN energy terms are omitted and 2.5PN radiation "
+         "reaction removes energy.");
     auto [verdict, verdict_color] = energy_verdict(diagnostics.energy_error);
-    if (begin_form("conservation", 190)) {
+    if (begin_form("conservation", 250)) {
         struct Row {
             const char* label;
             std::string text;
@@ -3606,7 +5834,10 @@ static void draw_diagnostics_tab() {
                              Row{"Energy drift |ΔE/E₀|", fmt("%.2e", diagnostics.energy_error), TEXT},
                              Row{"Verdict", verdict, verdict_color},
                              Row{"Momentum |P|, ideal 0", fmt("%.2e", diagnostics.momentum), TEXT},
-                             Row{"Spin drift |dL|/|L₀|", fmt("%.2e", diagnostics.angular_error), TEXT}}) {
+                             Row{"Spin drift |dL|/|L₀|", fmt("%.2e", diagnostics.angular_error), TEXT},
+                             Row{"Radiated energy", fmt("%.3e", radiated_energy), TEXT},
+                             Row{"Thermal floor input", fmt("%.3e", thermal_floor_energy_added), TEXT},
+                             Row{"Collision energy residual", fmt("%.3e", collision_energy_residual), TEXT}}) {
             form_row(r.label);
             text_right(r.text, r.rgba);
         }
@@ -3716,7 +5947,7 @@ static void draw_hud() {
             const char* font;
         };
         for (const Row& r : {Row{"METHOD", integrator_name, TEXT, "Regular"},
-                             Row{"STEP", fmt("dt %.0e yr   ×%.1f", DT, time_scale), TEXT, "Regular"},
+                             Row{"STEP", fmt("dt %.0e yr   ×%.2f", DT, time_scale), TEXT, "Regular"},
                              Row{"|ΔE/E₀|", fmt("%.2e   %s", diagnostics.energy_error, verdict.c_str()),
                                  verdict_color, "SemiBold"},
                              Row{"FRAME", fmt("%4.0f fps", ImGui::GetIO().Framerate), TEXT_SOFT, "Regular"}}) {
@@ -3794,47 +6025,63 @@ static void build_ui(double scene_width, double height) {
 // ============================================================
 
 // Run this frame's physics steps; returns the number of steps attempted.
-static int advance_simulation() {
-    if (paused) return 0;
-    int steps = std::max(1, static_cast<int>(STEPS_PER_FRAME * time_scale));
+static void advance_simulation() {
+    if (paused || pending_collision) return;
+    simulation_step_accumulator += STEPS_PER_FRAME * time_scale;
+    const int steps = static_cast<int>(simulation_step_accumulator);
+    if (steps == 0) return;
+    simulation_step_accumulator -= steps;
+
     for (int i = 0; i < steps; ++i) {
-        if (!physics_step()) break;
+        if (!physics_step()) {
+            simulation_step_accumulator = 0.0;
+            if (pending_collision) {
+                simulation_years = pending_collision->simulation_time;
+                record_history();
+                if (pending_collision->event.first < NUM_BODIES &&
+                    pending_collision->event.second < NUM_BODIES)
+                    focus_on_collision(pending_collision->event.first, pending_collision->event.second);
+            }
+            break;
+        }
         simulation_years += DT;
         record_history();
     }
-    return steps;
 }
 
-
-// Light-delayed positions and exaggerated radii for rendering.
+// Light-delayed positions and physical radii for rendering.
 static std::pair<Vec3s, Doubles> displayed_state() {
     Vec3s shown_positions = apparent_positions();
+    if (collision_event_display) {
+        const Doubles delayed_times = light_delayed_times();
+        bool observer_caught_up = true;
+        for (int body : {collision_event_display->first_body, collision_event_display->second_body}) {
+            const int resolved_body = resolve_collision_follow_body(body);
+            if (resolved_body < 0 || resolved_body >= static_cast<int>(shown_positions.size())) continue;
+            shown_positions[resolved_body] = positions[resolved_body];
+            if (delayed_times[resolved_body] < collision_event_display->simulation_time)
+                observer_caught_up = false;
+        }
+        if (!pending_collision && observer_caught_up) collision_event_display.reset();
+    }
     Doubles shown_radii(NUM_BODIES);
 
-    for (int i = 0; i < NUM_BODIES; ++i)
-        shown_radii[i] =
-            collision_radii[i] * body_visual_exaggeration[i] * body_visual_scales[i];
-
-    for (int i = 0; i < NUM_STARS; ++i)
-        shown_radii[i] = star_should_render(i) ? shown_radii[i] * star_scale : 0.0;
-
-    for (int i = NUM_STARS; i < NUM_BODIES; ++i)
-        shown_radii[i] *= planet_scale;
+    for (int i = 0; i < NUM_BODIES; ++i) {
+        if (!body_active[i]) continue;
+        if (i < NUM_STARS && !star_should_render(i)) continue;
+        shown_radii[i] = collision_radii[i];
+    }
 
     return {shown_positions, shown_radii};
 }
 
-// Rebuild trails every TRAIL_UPDATE_INTERVAL; cut them further out at high speed.
-static void refresh_trails(const Vec3s& shown_positions, const Doubles& shown_radii, int steps, double delta_time) {
+// Rebuild trails at a short wall-clock interval, trimming only at physical body radii.
+static void refresh_trails(const Vec3s& shown_positions, const Doubles& shown_radii) {
     double now = perf_now();
     double interval = TRAIL_UPDATE_INTERVAL / std::max(time_scale, 1.0);
     if (!streamed_state_changed && now - last_trail_update < interval) return;
 
-    // A body moves this far before the next refresh; keep the trail tip out of its sphere.
-    double simulation_interval = DT * steps * interval / delta_time;
-    Doubles cut_radii(NUM_BODIES);
-    for (int i = 0; i < NUM_BODIES; ++i) cut_radii[i] = shown_radii[i] + norm(velocities[i]) * simulation_interval;
-    update_trails(shown_positions, cut_radii);
+    update_trails(shown_positions, shown_radii);
     last_trail_update = now;
     streamed_state_changed = false;
 }
@@ -3844,7 +6091,8 @@ static void write_lights(const Vec3s& shown_positions, const Doubles& shown_radi
     Doubles star_luminosities(NUM_STARS);
     std::vector<Rgb3> star_colours(NUM_STARS, Rgb3{1.0, 1.0, 1.0});
     for (int i = 0; i < NUM_STARS; ++i) {
-        star_luminosities[i] = stellar_luminosity(star_types[i], masses[i], collision_radii[i]);
+        star_luminosities[i] =
+            STELLAR_LIGHT_GAIN * stellar_luminosity(star_types[i], masses[i], collision_radii[i]);
         star_type_ids[i] = static_cast<GLint>(star_types[i]);
         star_render_enabled[i] = star_should_render(i) ? 1 : 0;
         if (show_star_colour)
@@ -3879,7 +6127,12 @@ static void write_body_instances(const Vec3s& shown_positions, const Doubles& sh
             static_cast<float>(rotation_axes[i].x), static_cast<float>(rotation_axes[i].y),
             static_cast<float>(rotation_axes[i].z), static_cast<float>(rotation_angle),
             static_cast<float>(body_is_gas[i]), static_cast<float>(body_seeds[i]),
-            static_cast<float>(body_oblateness[i]), static_cast<float>(body_roughness[i])};
+            static_cast<float>(body_oblateness[i]), static_cast<float>(body_roughness[i]),
+            static_cast<float>(collision_visual_state[i].local_axis.x),
+            static_cast<float>(collision_visual_state[i].local_axis.y),
+            static_cast<float>(collision_visual_state[i].local_axis.z),
+            static_cast<float>(collision_visual_state[i].deformation),
+            static_cast<float>(collision_visual_state[i].heat)};
         body_data.insert(body_data.end(), row, row + BODY_INSTANCE_FLOATS);
     }
     glBindBuffer(GL_ARRAY_BUFFER, body_buffer);
@@ -3897,14 +6150,15 @@ static CameraMatrices camera_matrices(const Vec3s& shown_positions, const Double
     double nearest_surface = std::numeric_limits<double>::infinity();
     int count = visible_body_count();
     for (int i = 0; i < NUM_BODIES; ++i) {
-        if (!body_active[i] || body_is_proxy[i] || (i < NUM_STARS && !star_should_render(i))) continue;
+        if (!body_active[i] || (i < NUM_STARS && !star_should_render(i))) continue;
         double d = norm(shown_positions[i] - camera_position);
         far_extent = std::max(far_extent, d + shown_radii[i]);
         if (i < count) nearest_surface = std::min(nearest_surface, d - shown_radii[i] * GAS_SHELL);
     }
+    nearest_surface = std::max(nearest_surface, 1e-12);
     double far_plane = std::max(200.0, far_extent + 100.0);
-    nearest_surface = std::max(nearest_surface, 1e-5);
-    double near_plane = std::max(1e-5, std::min(0.01, nearest_surface * 0.25));
+    far_plane = std::min(far_plane, std::max(1e-4, nearest_surface * 1e6));
+    double near_plane = std::max(1e-12, std::min(0.01, nearest_surface * 0.25));
 
     Mat4 projection = perspective(FOV_DEGREES, aspect, near_plane, far_plane);
     Mat4 view = look_at(camera_position, camera_position + get_camera_forward(), WORLD_UP);
@@ -3955,6 +6209,82 @@ static void set_scene_uniforms(const Mat4& projection, const Mat4& view) {
     glActiveTexture(GL_TEXTURE0);
 }
 
+static void init_debris_renderer() {
+    debris_program = make_program(DEBRIS_VERTEX_SHADER, DEBRIS_FRAGMENT_SHADER);
+    std::vector<float> mesh_vertices;
+    std::vector<uint32_t> mesh_indices;
+    create_sphere_mesh(mesh_vertices, mesh_indices, 12, 18);
+    debris_index_count = static_cast<GLsizei>(mesh_indices.size());
+    glGenBuffers(1, &debris_mesh_buffer);
+    glBindBuffer(GL_ARRAY_BUFFER, debris_mesh_buffer);
+    glBufferData(GL_ARRAY_BUFFER, mesh_vertices.size() * sizeof(float), mesh_vertices.data(), GL_STATIC_DRAW);
+    glGenBuffers(1, &debris_index_buffer);
+    glGenVertexArrays(1, &debris_vao);
+    glGenBuffers(1, &debris_buffer);
+    glBindVertexArray(debris_vao);
+    bind_attribs(debris_vao, debris_program, debris_mesh_buffer, {{"in_unit_position", 3}});
+    glBindBuffer(GL_ARRAY_BUFFER, debris_buffer);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(MAX_DEBRIS_BODIES * 17 * sizeof(float)), nullptr,
+                 GL_STREAM_DRAW);
+    bind_attribs(debris_vao, debris_program, debris_buffer,
+                 {{"in_center", 3}, {"in_radius", 1}, {"in_temperature", 1}, {"in_vapor_fraction", 1},
+                  {"in_compression", 1}, {"in_color", 3}, {"in_seed", 1}, {"in_spin_axis", 3},
+                  {"in_spin_angle", 1}, {"in_spin_rate", 1}, {"in_roughness", 1}}, 1);
+    glBindVertexArray(debris_vao);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, debris_index_buffer);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, mesh_indices.size() * sizeof(uint32_t), mesh_indices.data(), GL_STATIC_DRAW);
+}
+
+static void draw_debris(const Mat4& projection, const Mat4& view, double current_time) {
+    if (!show_planets) return;
+    const SphResult sph = evaluate_debris_sph(positions, velocities);
+    std::vector<float> instances;
+    instances.reserve(static_cast<size_t>(MAX_DEBRIS_BODIES) * 17);
+    for (int slot = 0; slot < MAX_DEBRIS_BODIES; ++slot) {
+        const int body = debris_body_index(slot);
+        if (!body_active[body]) continue;
+        const auto& thermal = debris_thermal_state[static_cast<size_t>(slot)];
+        const double smoothing_length =
+            std::max({thermal.smoothing_length_au, 2.0 * collision_radii[body], 1e-12});
+        const double self_density = masses[body] * wendland_c2_kernel(0.0, smoothing_length);
+        const double compression = thermal.vapor_fraction > 0.02 && self_density > 0.0
+                                       ? std::clamp(sph.density[body] / self_density, 0.0, 100.0)
+                                       : 1.0;
+        instances.push_back(static_cast<float>(positions[body].x));
+        instances.push_back(static_cast<float>(positions[body].y));
+        instances.push_back(static_cast<float>(positions[body].z));
+        instances.push_back(static_cast<float>(collision_radii[body]));
+        instances.push_back(static_cast<float>(thermal.temperature_kelvin));
+        instances.push_back(static_cast<float>(thermal.vapor_fraction));
+        instances.push_back(static_cast<float>(compression));
+        for (double component : thermal.surface_color)
+            instances.push_back(static_cast<float>(component));
+        instances.push_back(static_cast<float>(thermal.surface_seed));
+        instances.push_back(static_cast<float>(thermal.spin_axis.x));
+        instances.push_back(static_cast<float>(thermal.spin_axis.y));
+        instances.push_back(static_cast<float>(thermal.spin_axis.z));
+        instances.push_back(static_cast<float>(thermal.spin_phase + current_time * thermal.spin_rate));
+        instances.push_back(static_cast<float>(thermal.spin_rate));
+        instances.push_back(static_cast<float>(thermal.roughness));
+    }
+    const GLsizei count = static_cast<GLsizei>(instances.size() / 17);
+    if (count == 0) return;
+
+    glBindBuffer(GL_ARRAY_BUFFER, debris_buffer);
+    glBufferData(GL_ARRAY_BUFFER, instances.size() * sizeof(float), instances.data(), GL_STREAM_DRAW);
+    glUseProgram(debris_program);
+    set_mat4(debris_program, "mvp", gl_matrix(mat_mul(projection, view)));
+    set_float(debris_program, "time", static_cast<float>(current_time));
+    set_int(debris_program, "star_count", NUM_STARS);
+    set_vec4_array(debris_program, "star_lights", star_light_data.data(), MAX_STAR_LIGHTS);
+    set_vec4_array(debris_program, "star_light_colors", star_light_color_data.data(), MAX_STAR_LIGHTS);
+    glBindVertexArray(debris_vao);
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+    glDrawElementsInstanced(GL_TRIANGLES, debris_index_count, GL_UNSIGNED_INT, nullptr, count);
+    glEnable(GL_BLEND);
+}
+
 static GLuint ensure_star_program(StellarType type) {
     size_t index = static_cast<size_t>(type);
     if (star_programs[index] != 0) return star_programs[index];
@@ -3993,13 +6323,43 @@ static void draw_scene(const Mat4& projection, const Mat4& view, double far_plan
     draw_background(projection, view, width, height, far_plane);
 
     int count = visible_body_count();
-    int planet_count = count - NUM_STARS;
     glDisable(GL_BLEND);
-    if (planet_count > 0) {
+    if (count > NUM_STARS) {
         glUseProgram(body_program);
-        glBindVertexArray(body_vao);
-        glDrawElementsInstanced(GL_TRIANGLES, static_cast<GLsizei>(sphere_indices.size()), GL_UNSIGNED_INT, nullptr,
-                                planet_count);
+        set_float(body_program, "time", static_cast<float>(current_time));
+        const auto draw_active_runs = [&](const std::vector<int>& bodies, GLuint vao, GLsizei index_count) {
+            size_t cursor = 0;
+            while (cursor < bodies.size()) {
+                if (!body_active[bodies[cursor]]) {
+                    ++cursor;
+                    continue;
+                }
+                const int first = bodies[cursor];
+                size_t end = cursor + 1;
+                while (end < bodies.size() && bodies[end] == bodies[end - 1] + 1 &&
+                       body_active[bodies[end]])
+                    ++end;
+                set_int(body_program, "first_body", first);
+                glBindVertexArray(vao);
+                glDrawElementsInstanced(GL_TRIANGLES, index_count, GL_UNSIGNED_INT, nullptr,
+                                        static_cast<GLsizei>(end - cursor));
+                cursor = end;
+            }
+        };
+        std::vector<int> planet_bodies, moon_bodies;
+        for (size_t system = 0; system < system_planet_indices.size(); ++system) {
+            if (system == 0 || system_generated[system]) {
+                for (int planet : system_planet_indices[system]) {
+                    planet_bodies.push_back(NUM_STARS + planet);
+                    for (int moon : planet_moon_indices[planet])
+                        moon_bodies.push_back(NUM_STARS + NUM_PLANETS + moon);
+                }
+            } else {
+                planet_bodies.push_back(NUM_STARS + system_proxy_planet_indices[system]);
+            }
+        }
+        draw_active_runs(planet_bodies, planet_vao, static_cast<GLsizei>(sphere_indices.size()));
+        draw_active_runs(moon_bodies, moon_vao, static_cast<GLsizei>(moon_sphere_indices.size()));
     }
 
     for (int type = 0; type < STAR_TYPE_COUNT; ++type) {
@@ -4026,6 +6386,7 @@ static void draw_scene(const Mat4& projection, const Mat4& view, double far_plan
                                 NUM_STARS);
     }
     glEnable(GL_BLEND);
+    draw_debris(projection, view, current_time);
     if (show_corona) draw_corona(projection, view, current_time);
     if (show_atmospheres && show_planets) draw_atmospheres(projection, view);
 
@@ -4078,16 +6439,24 @@ static void release_gl_resources() {
     for (const auto& [key, chunk] : background_chunks) release_chunk(chunk);
     glDeleteVertexArrays(1, &label_vao);
     glDeleteVertexArrays(1, &nebula_vao);
-    glDeleteVertexArrays(1, &body_vao);
+    glDeleteVertexArrays(1, &planet_vao);
+    glDeleteVertexArrays(1, &moon_vao);
     glDeleteBuffers(1, &body_buffer);
     glDeleteBuffers(1, &sphere_index_buffer);
     glDeleteBuffers(1, &sphere_buffer);
+    glDeleteBuffers(1, &moon_sphere_index_buffer);
+    glDeleteBuffers(1, &moon_sphere_buffer);
     for (int type = 0; type < STAR_TYPE_COUNT; ++type) {
         if (star_vaos[type]) glDeleteVertexArrays(1, &star_vaos[type]);
         if (star_programs[type]) glDeleteProgram(star_programs[type]);
     }
     for (GLuint p : {label_program, nebula_program, point_program, line_program, body_program})
         glDeleteProgram(p);
+    if (debris_vao) glDeleteVertexArrays(1, &debris_vao);
+    if (debris_buffer) glDeleteBuffers(1, &debris_buffer);
+    if (debris_mesh_buffer) glDeleteBuffers(1, &debris_mesh_buffer);
+    if (debris_index_buffer) glDeleteBuffers(1, &debris_index_buffer);
+    if (debris_program) glDeleteProgram(debris_program);
     glDeleteTextures(1, &light_table_texture);
     release_atmospheres();
     release_glare_and_corona();
@@ -4100,7 +6469,8 @@ static void release_gl_resources() {
 
 int main() {
 #ifdef _OPENMP
-    omp_set_num_threads(4);  // limit OpenMP to 4 threads; change the number to taste
+    const int openmp_threads = std::clamp(omp_get_max_threads(), 1, 8);
+    omp_set_num_threads(openmp_threads);
     std::printf("OpenMP threads: %d\n", omp_get_max_threads());
 #endif
     // ---- world ----
@@ -4108,18 +6478,26 @@ int main() {
     history_times.assign(HISTORY_CAPACITY, 0.0);
     history_positions.assign(static_cast<size_t>(HISTORY_CAPACITY) * NUM_BODIES, Vec3{});
     reset_history();
+    capture_initial_state();
+    reset_history();
 
     TRINARY_STARS = system_star_indices[0];
     TRINARY_PLANETS = system_planet_indices[0];
     TRINARY_BODIES = TRINARY_STARS;
-    for (int p : TRINARY_PLANETS) TRINARY_BODIES.push_back(NUM_STARS + p);
+    for (int p : TRINARY_PLANETS) {
+        TRINARY_BODIES.push_back(NUM_STARS + p);
+        for (int moon : planet_moon_indices[p])
+            TRINARY_BODIES.push_back(NUM_STARS + NUM_PLANETS + moon);
+    }
 
     SCENARIO_NAMES = {"Original (chaotic)"};
     for (const auto& b : SCENARIO_BUILDERS) SCENARIO_NAMES.push_back(b.name);
+    initialize_collision_presets();
+    for (const auto& preset : COLLISION_PRESETS) SCENARIO_NAMES.push_back(preset.name);
     for (const auto& name : SCENARIO_NAMES) scenarios[name] = build_scenario(name);
     scenario_name = SCENARIO_NAMES[0];
 
-    FOLLOW_OPTIONS = {"Free flight", "Selected body"};
+    FOLLOW_OPTIONS = {"Free flight", "Selected body", "Collision pair"};
     for (const auto& n : system_names) FOLLOW_OPTIONS.push_back("Centre of " + n);
 
     for (int x : {-1, 0, 1})
@@ -4131,15 +6509,31 @@ int main() {
     camera_body_positions = positions;
     camera_body_radii = collision_radii;
 
-    for (const auto& stars : system_star_indices) (void)stars;
+        system_body_indices.clear();
+
     for (size_t s = 0; s < system_star_indices.size(); ++s) {
         std::vector<int> members = system_star_indices[s];
-        for (int p : system_planet_indices[s]) members.push_back(NUM_STARS + p);
-        system_body_indices.push_back(members);
+
+        // Add planets and their moons.
+        for (int p : system_planet_indices[s]) {
+            members.push_back(NUM_STARS + p);
+
+            for (int moon : planet_moon_indices[p]) {
+                members.push_back(NUM_STARS + NUM_PLANETS + moon);
+            }
+        }
+
+        system_body_indices.push_back(std::move(members));
     }
+
     body_system.assign(NUM_BODIES, 0);
-    for (size_t s = 0; s < system_body_indices.size(); ++s)
-        for (int m : system_body_indices[s]) body_system[m] = static_cast<int>(s);
+
+    for (size_t s = 0; s < system_body_indices.size(); ++s) {
+        for (int body : system_body_indices[s]) {
+            body_system[body] = static_cast<int>(s);
+        }
+    }
+    switch_generated_system(0);
 
     // ---- OpenGL initialization ----
 #ifdef __linux__
@@ -4178,6 +6572,7 @@ int main() {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
     load_all_shaders();
+    init_debris_renderer();
     point_program = make_program(POINT_VERTEX_SHADER, POINT_FRAGMENT_SHADER);
     body_program = make_program(BODY_VERTEX_SHADER, BODY_FRAGMENT_SHADER);
     line_program = make_program(LINE_VERTEX_SHADER, LINE_FRAGMENT_SHADER);
@@ -4206,9 +6601,11 @@ int main() {
         linear_body_colors.push_back(linear);
         if (i >= NUM_STARS) body_albedos[i] = (linear[0] + linear[1] + linear[2]) / 3.0;
     }
+    initial_body_color_array = body_color_array;
+    initial_linear_body_colors = linear_body_colors;
+    initial_body_albedos = body_albedos;
     light_table_texture = make_texture(LIGHT_TABLE_WIDTH, NUM_BODIES, GL_RGBA32F, GL_RGBA, GL_NEAREST);
     set_int(body_program, "light_table", LIGHT_TABLE_UNIT);
-    set_int(body_program, "first_body", NUM_STARS);
     init_post_processing();
     init_atmospheres();
 
@@ -4235,15 +6632,19 @@ int main() {
     // Body mesh
     std::vector<float> sphere_vertices;
     create_sphere_mesh(sphere_vertices, sphere_indices);
+    std::vector<float> moon_sphere_vertices;
+    create_sphere_mesh(moon_sphere_vertices, moon_sphere_indices);
     glGenBuffers(1, &sphere_buffer);
     glBindBuffer(GL_ARRAY_BUFFER, sphere_buffer);
     glBufferData(GL_ARRAY_BUFFER, sphere_vertices.size() * sizeof(float), sphere_vertices.data(), GL_STATIC_DRAW);
+    glGenBuffers(1, &moon_sphere_buffer);
+    glBindBuffer(GL_ARRAY_BUFFER, moon_sphere_buffer);
+    glBufferData(GL_ARRAY_BUFFER, moon_sphere_vertices.size() * sizeof(float), moon_sphere_vertices.data(),
+                 GL_STATIC_DRAW);
     glGenBuffers(1, &body_buffer);
     glBindBuffer(GL_ARRAY_BUFFER, body_buffer);
     glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(NUM_BODIES) * BODY_INSTANCE_FLOATS * 4, nullptr,
                  GL_DYNAMIC_DRAW);
-    glGenVertexArrays(1, &body_vao);
-    bind_attribs(body_vao, body_program, sphere_buffer, {{"in_unit_position", 3}});
     body_instance_attribs = {{"in_center", 3},
                              {"in_color", 3},
                              {"in_radius", 1},
@@ -4253,13 +6654,27 @@ int main() {
                              {"in_is_gas", 1},
                              {"in_seed", 1},
                              {"in_oblateness", 1},
-                             {"in_roughness", 1}};
-    bind_attribs(body_vao, body_program, body_buffer, body_instance_attribs, 1,
-                 NUM_STARS * BODY_INSTANCE_FLOATS);
+                             {"in_roughness", 1},
+                             {"in_impact_axis", 3},
+                             {"in_impact_strength", 1},
+                             {"in_impact_heat", 1}};
     glGenBuffers(1, &sphere_index_buffer);
-    glBindVertexArray(body_vao);
+    glGenVertexArrays(1, &planet_vao);
+    bind_attribs(planet_vao, body_program, sphere_buffer, {{"in_unit_position", 3}});
+    bind_attribs(planet_vao, body_program, body_buffer, body_instance_attribs, 1,
+                 NUM_STARS * BODY_INSTANCE_FLOATS);
+    glBindVertexArray(planet_vao);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sphere_index_buffer);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, sphere_indices.size() * sizeof(uint32_t), sphere_indices.data(),
+                 GL_STATIC_DRAW);
+    glGenVertexArrays(1, &moon_vao);
+    bind_attribs(moon_vao, body_program, moon_sphere_buffer, {{"in_unit_position", 3}});
+    bind_attribs(moon_vao, body_program, body_buffer, body_instance_attribs, 1,
+                 (NUM_STARS + NUM_PLANETS) * BODY_INSTANCE_FLOATS);
+    glBindVertexArray(moon_vao);
+    glGenBuffers(1, &moon_sphere_index_buffer);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, moon_sphere_index_buffer);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, moon_sphere_indices.size() * sizeof(uint32_t), moon_sphere_indices.data(),
                  GL_STATIC_DRAW);
     init_glare_and_corona(body_instance_attribs);
 
@@ -4295,18 +6710,19 @@ int main() {
             begin_ui_frame();
             build_ui(scene_width, window_height);
 
-            int steps = advance_simulation();
+            advance_pending_collision_event(delta_time);
+            update_streamed_system_for_camera();
+            advance_simulation();
             update_diagnostics();
 
             auto [shown_positions, shown_radii] = displayed_state();
             camera_body_positions = shown_positions;
             camera_body_radii = shown_radii;
-            refresh_trails(shown_positions, shown_radii, steps, delta_time);
+            refresh_trails(shown_positions, shown_radii);
             write_body_instances(shown_positions, shown_radii);
 
             update_camera(delta_time);
             update_follow_camera();
-            update_streamed_system_for_camera();
             constrain_camera_to_bodies(shown_positions, shown_radii);
 
             // The scene fills the window left of the panel, in framebuffer pixels.

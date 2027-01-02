@@ -13,7 +13,7 @@ uniform float centre_weight;  // mean of the meter's centre weighting over the f
 out vec4 frag_color;
 
 const float PLANET_KEY = 0.18;  // middle grey
-const float STAR_KEY = 0.32;    // a star filling the frame is a bright subject
+const float STAR_KEY = 0.50;    // keep a resolved star noticeably brighter than a middle-grey subject
 
 // One texel: the exposure, eased toward the key over the metered mean luminance. The subject
 // is the planets, or a star once it fills the centre of the frame.

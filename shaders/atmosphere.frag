@@ -63,23 +63,39 @@ void main() {
         vec3 sample_depth = (beta_rayleigh + beta_mie) * density;
         view_depth += 0.5 * sample_depth;
 
-        for (int slot = 0; slot < 4; slot++) {
-            vec3 l;
-            vec3 irradiance;
-            if (!star_light(p, body, slot, l, irradiance)) break;
-            if (sphere_hits(p, l, planet.xyz, planet.w).x > 0.0) continue;
+        // Direct illumination from stars.
+for (int slot = 0; slot < 4; slot++) {
+    vec3 l;
+    vec3 irradiance;
+    if (!star_light(p, body, slot, l, irradiance)) break;
+    if (sphere_hits(p, l, planet.xyz, planet.w).x > 0.0) continue;
 
-            float light_length = sphere_hits(p, l, planet.xyz, top).y / float(LIGHT_STEPS);
-            float light_density = 0.0;
-            for (int k = 0; k < LIGHT_STEPS; k++) {
-                vec3 q = p + l * (float(k) + 0.5) * light_length;
-                light_density += exp(-(length(q - planet.xyz) - planet.w) / scale_height);
-            }
-            vec3 light_depth = (beta_rayleigh + beta_mie) * light_density * light_length;
-            float mu = dot(direction, l);
-            vec3 phase = beta_rayleigh * rayleigh_phase(mu) + beta_mie * mie_albedo * mie_phase(mu);
-            scattered += irradiance * exp(-view_depth - light_depth) * phase * density;
-        }
+    float light_length = sphere_hits(p, l, planet.xyz, top).y / float(LIGHT_STEPS);
+    float light_density = 0.0;
+
+    for (int k = 0; k < LIGHT_STEPS; k++) {
+        vec3 q = p + l * (float(k) + 0.5) * light_length;
+        light_density += exp(-(length(q - planet.xyz) - planet.w) / scale_height);
+    }
+
+    vec3 light_depth = (beta_rayleigh + beta_mie) * light_density * light_length;
+    float mu = dot(direction, l);
+    vec3 phase = beta_rayleigh * rayleigh_phase(mu)
+               + beta_mie * mie_albedo * mie_phase(mu);
+
+    scattered += irradiance * exp(-view_depth - light_depth) * phase * density;
+}
+
+// Reflected illumination from nearby bodies.
+if (use_bounce != 0) {
+    vec3 bounce = bounce_irradiance(p, normalize(p - planet.xyz), body);
+
+    float mu = dot(direction, normalize(p - planet.xyz));
+    vec3 phase = beta_rayleigh * rayleigh_phase(mu)
+               + beta_mie * mie_albedo * mie_phase(mu);
+
+    scattered += bounce * exp(-view_depth) * phase * density;
+}
         view_depth += 0.5 * sample_depth;
     }
 

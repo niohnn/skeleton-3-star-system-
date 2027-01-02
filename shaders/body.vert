@@ -11,10 +11,14 @@ in float in_is_gas;
 in float in_seed;
 in float in_oblateness;
 in float in_roughness;
+in vec3 in_impact_axis;
+in float in_impact_strength;
+in float in_impact_heat;
 
 uniform mat4 view;
 uniform mat4 projection;
 uniform int first_body;  // body index of instance 0
+uniform float time;
 
 out vec3 vertex_color;
 out vec3 world_position;
@@ -25,6 +29,9 @@ flat out float body_is_gas;
 flat out float body_seed;
 flat out float body_angle;
 flat out vec3 body_rotation_axis;
+flat out float impact_strength;
+flat out float impact_heat;
+flat out vec3 body_impact_axis;
 flat out int body_index;
 
 vec3 displaced(vec3 p, float seed, float rough) {
@@ -49,10 +56,19 @@ void main() {
     vec3 p = in_unit_position;   // body-fixed coordinates
     vec3 n = p;                  // exact normal on a unit sphere
 
-    bool rocky = in_is_star < 0.5 && in_is_gas < 0.5;
-    if (rocky && in_roughness > 0.0) {
-        n = terrain_normal(p, in_seed, in_roughness);
-        p = displaced(p, in_seed, in_roughness);
+    float rocky_fraction = 1.0 - clamp(in_is_gas, 0.0, 1.0);
+    float terrain_strength = in_roughness * rocky_fraction;
+    if (in_is_star < 0.5 && terrain_strength > 0.0) {
+        n = terrain_normal(p, in_seed, terrain_strength);
+        p = displaced(p, in_seed, terrain_strength);
+    }
+    if (in_impact_strength > 0.0) {
+        n = collision_deform_normal(n, in_impact_axis, in_impact_strength);
+        p = collision_deform_position(p, in_impact_axis, in_impact_strength, in_seed);
+        float ripple = sin(dot(p, in_impact_axis) * 17.0 - time * 23.0 + in_seed) *
+                       in_impact_strength * 0.018;
+        p += normalize(in_impact_axis) * ripple;
+        p *= 1.0 + in_impact_strength * 0.012 * sin(time * 11.0 + in_seed);
     }
 
     vec3 rp = rotate_around_axis(p, axis, in_rotation_angle);
@@ -75,6 +91,9 @@ void main() {
     body_seed = in_seed;
     body_angle = in_rotation_angle;
     body_rotation_axis = axis;
+    impact_strength = in_impact_strength;
+    impact_heat = in_impact_heat;
+    body_impact_axis = in_impact_axis;
     body_index = first_body + gl_InstanceID;
 
     gl_Position = projection * view * vec4(world_position, 1.0);
